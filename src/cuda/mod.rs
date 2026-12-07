@@ -814,6 +814,11 @@ fn load_functions(module: &Arc<CudaModule>, policy: KernelPolicy, cc: (i32, i32)
 /// Returns whether the cubin came from disk. The probe owns its CUDA context and
 /// drops all function handles before returning.
 pub fn probe_pascal_module(device: usize) -> anyhow::Result<bool> {
+    let (_, _, cache_hit) = load_pascal_module(device)?;
+    Ok(cache_hit)
+}
+
+fn load_pascal_module(device: usize) -> anyhow::Result<(Arc<CudaContext>, HashMap<String, CudaFunction>, bool)> {
     anyhow::ensure!(std::env::var("STRATA_EXPERIMENTAL_PASCAL").as_deref() == Ok("1"),
         "the Pascal module probe requires STRATA_EXPERIMENTAL_PASCAL=1");
     let ctx = cuda_context(device)?;
@@ -838,7 +843,7 @@ pub fn probe_pascal_module(device: usize) -> anyhow::Result<bool> {
     let need = attn_prefill_smem(256);
     anyhow::ensure!(need > budget, "expected HD=256 prefill to exceed the sm_61 shared memory budget");
     crate::say!("RS03-A: full module loaded, 470 CUDA functions resolved; attn_prefill_256 needs {need} B dynamic, budget {budget} B after {stat} B static");
-    Ok(cache_hit)
+    Ok((ctx, fns, cache_hit))
 }
 
 impl Gpu {
@@ -2614,6 +2619,39 @@ mod tests {
         anyhow::ensure!(message.contains("sm_61") && message.contains("requires sm_70"),
             "expected the sm_61 execution gate, got {model_error:#}");
         eprintln!("RS03-A: ordinary CUDA backend rejected sm_61");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real SM 6.1 hardware"]
+    fn rs03_b_executes_pascal_add() -> anyhow::Result<()> {
+        use cudarc::driver::PushKernelArg;
+
+        const N: usize = 259;
+        const PADDED: usize = 512;
+        let (ctx, fns, _) = super::load_pascal_module(0)?;
+        let add = fns.get("add").context("missing CUDA add")?;
+        let stream = ctx.new_stream().context("create CUDA stream")?;
+
+        let x: Vec<f32> = (0..PADDED).map(|i| i as f32 * 0.5 - 64.0).collect();
+        let y: Vec<f32> = (0..PADDED).map(|i| -0.25 * ((i % 11 + 1) as f32)).collect();
+        let mut device_x = stream.clone_htod(x.as_slice()).context("allocate CUDA x and copy host to device")?;
+        let device_y = stream.clone_htod(y.as_slice()).context("allocate CUDA y and copy host to device")?;
+        eprintln!("RS03-B: allocated and uploaded two CUDA buffers of {PADDED} f32 values");
+
+        let n = N as i32;
+        let mut launch = stream.launch_builder(add);
+        launch.arg(&mut device_x).arg(&device_y).arg(&n);
+        // SAFETY: add takes two f32 device pointers and an i32 length. Both buffers cover the full grid.
+        unsafe { launch.launch(super::Gpu::grid(N)) }.context("launch CUDA add")?;
+        stream.synchronize().context("synchronize CUDA add")?;
+        let actual = stream.clone_dtoh(&device_x).context("copy CUDA add result to host")?;
+
+        for (i, &value) in actual.iter().enumerate() {
+            let expected = if i < N { x[i] + y[i] } else { x[i] };
+            anyhow::ensure!(value == expected, "CUDA add at index {i}: got {value}, expected {expected}");
+        }
+        eprintln!("RS03-B: CUDA add synchronized and read back; {N} results match CPU, {} padding values intact", PADDED - N);
         Ok(())
     }
 
