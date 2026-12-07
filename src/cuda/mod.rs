@@ -2377,6 +2377,28 @@ mod tests {
         super::nvrtc::cubin(SRC, "sm_70").expect("NVRTC 12.x must compile for sm_70 without a GPU");
     }
 
+    /// RS02 baseline. Exercise the complete production source generator before changing the Pascal kernels.
+    #[test]
+    #[ignore = "RS02 compile-only probe, run manually on Lenovo with NVRTC 12.9.86"]
+    fn nvrtc_compiles_device_source_for_sm61() -> anyhow::Result<()> {
+        let path = std::env::var_os("STRATA_NVRTC").map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("set STRATA_NVRTC to the absolute path to libnvrtc.so.12.9.86"))?;
+        anyhow::ensure!(path.is_absolute(), "STRATA_NVRTC must be an absolute path");
+        let library = path.canonicalize()?;
+        anyhow::ensure!(library.file_name().and_then(|n| n.to_str()) == Some("libnvrtc.so.12.9.86"),
+            "expected libnvrtc.so.12.9.86, resolved {}", library.display());
+        let version = super::nvrtc::version().ok_or_else(super::nvrtc::missing)?;
+        anyhow::ensure!(version == (12, 9), "expected NVRTC 12.9, got {version:?}");
+
+        let source = super::device_source(0, 0, false, false);
+        eprintln!("RS02: NVRTC {}, API {}.{}, sm_61, FP16 K/V, GEMM_TC=0, MMA_FMA=off, {} source bytes, extra options {:?}",
+            library.display(), version.0, version.1, source.len(), super::nvrtc::extra_opts());
+        let cubin = super::nvrtc::cubin(&source, "sm_61")?;
+        anyhow::ensure!(!cubin.is_empty(), "NVRTC returned an empty sm_61 cubin");
+        eprintln!("RS02: full sm_61 cubin, {} bytes", cubin.len());
+        Ok(())
+    }
+
     /// M1-T2..M1-T6, CPU-only (no device, no model, no `STRATA_MODEL`): the full generated source must produce a
     /// cubin for sm_70 **and** for sm_80. The last sm_70 blocker, `mma.m16n8k16`, is a CUDA-core fallback since
     /// M1-T4 (`src/cuda/kernels.cu:mma16816`), so no blocker list remains: any sm_70 diagnostic is a regression.
