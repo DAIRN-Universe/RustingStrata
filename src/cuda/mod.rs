@@ -429,13 +429,11 @@ pub(crate) fn attn_prefill_gather_smem(g: usize, hd: usize) -> usize {
 /// `invalid value for --gpu-architecture` from being the first thing the user sees.
 fn arch_support_error(cc: (i32, i32), nvrtc: (i32, i32)) -> Option<String> {
     (cc < (7, 5) && nvrtc.0 >= 13).then(|| format!(
-        "NVRTC {}.{} cannot compile for sm_{}{}: 13.x removed Volta (sm_70) support; install toolkit/NVRTC 12.x",
+        "NVRTC {}.{} cannot compile for sm_{}{}: 13.x removed targets older than sm_75; install toolkit/NVRTC 12.x",
         nvrtc.0, nvrtc.1, cc.0, cc.1))
 }
 
-/// The user-facing error for a device older than Volta, `None` for sm_70 and newer. The kernels need sm_70
-/// instructions (`__nanosleep`, `mma`): without this check NVRTC fails deep in the source on Pascal (sm_6x) and older
-/// (`identifier "__nanosleep" is undefined`). Checked before anything is compiled.
+/// The execution floor stays at Volta until Pascal module loading and launches are validated.
 fn min_arch_error(name: &str, cc: (i32, i32)) -> Option<String> {
     (cc < (7, 0)).then(|| format!(
         "{name} is sm_{}{}: the CUDA backend requires sm_70 or newer (Volta, Turing, Ampere and later); \
@@ -473,11 +471,44 @@ fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool
     cc == (7, 5) && !keep_tc && (gemm_fma || no_tensor_cores(name))
 }
 
-/// The kernel source a device compiles: `source()`, with `#define MMA_FMA 1` in front when `turing_fma` picked the
-/// CUDA-core branch. The define is part of the text the cubin cache key hashes, so the two variants never share a file.
-fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> String {
-    let src = source(k_mode, v_mode, gemm_tc);
-    if mma_fma { format!("#define MMA_FMA 1\n{src}") } else { src }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GemmMath { VoltaMma884, TensorCore, Fp32Fma }
+
+/// Quantized decode requires native DP4A on every CUDA target. The exact 6.1
+/// match admits GP10x to source generation only. Gpu::new gates execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelPolicy {
+    gemm: GemmMath,
+    int8_mma: bool,
+    dp4a_prefill: bool,
+    attention_f16x2: bool,
+}
+
+impl KernelPolicy {
+    fn for_device(cc: (i32, i32), name: &str, force_fma: bool, keep_tc: bool, no_dp4a_prefill: bool) -> Option<Self> {
+        let tu_fma = turing_fma(name, cc, force_fma, keep_tc);
+        let gemm = match cc {
+            (6, 1) => GemmMath::Fp32Fma,
+            c if c < (7, 0) => return None,
+            c if c < (7, 5) && !force_fma => GemmMath::VoltaMma884,
+            c if c < (7, 5) || tu_fma => GemmMath::Fp32Fma,
+            _ => GemmMath::TensorCore,
+        };
+        Some(Self { gemm, int8_mma: int8_gemm_arch(cc),
+            dp4a_prefill: tu_fma && !no_dp4a_prefill, attention_f16x2: tu_fma })
+    }
+
+    fn device_source(self, k_mode: u32, v_mode: u32) -> String {
+        let src = source(k_mode, v_mode, self.gemm == GemmMath::VoltaMma884);
+        let mut flags = String::new();
+        if self.gemm == GemmMath::Fp32Fma { flags.push_str("#define MMA_FMA 1\n"); }
+        if self.dp4a_prefill { flags.push_str("#define DP4A_PREFILL 1\n"); }
+        if self.attention_f16x2 { flags.push_str("#define ATTN_F16X2 1\n"); }
+        flags.push_str(&src);
+        flags
+    }
+
+    fn kernel_names(self) -> Vec<String> { kernel_names_with(self.int8_mma, self.dp4a_prefill) }
 }
 
 /// Whether the device has int8 tensor cores, i.e. whether the `gemmi_*`/`gemmis_*` prefill GEMM exists in its cubin
@@ -727,20 +758,20 @@ impl Gpu {
         if let Some(msg) = min_arch_error(&ctx.name().unwrap_or_default(), (maj, min)) {
             return Err(anyhow::anyhow!("{msg}")).context("CUDA init");
         }
-        let int8_mma = maj >= 8;
         let max_optin = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
             .unwrap_or(48 << 10).max(48 << 10) as u32;
         let arch: &'static str = Box::leak(format!("sm_{maj}{min}").into_boxed_str());
-        let gemm_fma = gemm_fma();
         let name = ctx.name().unwrap_or_default();
-        let mma_fma = turing_fma(&name, (maj, min), gemm_fma, std::env::var_os("STRATA_GEMM_TC").is_some());
-        let fma_path = if (maj, min) >= (7, 5) { mma_fma } else { gemm_fma };  // the branch actually compiled
-        crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
+        let policy = KernelPolicy::for_device((maj, min), &name, gemm_fma(),
+            std::env::var_os("STRATA_GEMM_TC").is_some(), std::env::var_os("STRATA_NO_DP4A").is_some())
+            .context("no CUDA kernel policy for this device")?;
+        crate::say!("{}", device_log(device, &name, arch, (maj, min), policy.gemm == GemmMath::Fp32Fma));
         let stream = ctx.new_stream()?;
-        let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && (maj, min) < (7, 5), mma_fma);
+        let src = policy.device_source(kv_k_mode, kv_v_mode);
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
-        let i8_gemm = int8_gemm_arch((maj, min));
-        let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
+        let int8_mma = policy.int8_mma;
+        let i8_gemm = int8_mma;
+        let dp4a_gemm = policy.dp4a_prefill;
         if dp4a_gemm { crate::detail!("cuda device {device}: TU11x native __dp4a prefill GEMM + f16x2 prefill attention enabled"); }
         let turing = !int8_mma && (maj, min) >= (7, 5);
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
@@ -750,7 +781,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm) {
+        for n in policy.kernel_names() {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -2377,7 +2408,7 @@ mod tests {
         super::nvrtc::cubin(SRC, "sm_70").expect("NVRTC 12.x must compile for sm_70 without a GPU");
     }
 
-    /// RS02 baseline. Exercise the complete production source generator before changing the Pascal kernels.
+    /// RS02 acceptance. Compile the full production source and check the registered entry points.
     #[test]
     #[ignore = "RS02 compile-only probe, run manually on Lenovo with NVRTC 12.9.86"]
     fn nvrtc_compiles_device_source_for_sm61() -> anyhow::Result<()> {
@@ -2390,9 +2421,17 @@ mod tests {
         let version = super::nvrtc::version().ok_or_else(super::nvrtc::missing)?;
         anyhow::ensure!(version == (12, 9), "expected NVRTC 12.9, got {version:?}");
 
-        let source = super::device_source(0, 0, false, false);
-        eprintln!("RS02: NVRTC {}, API {}.{}, sm_61, FP16 K/V, GEMM_TC=0, MMA_FMA=off, {} source bytes, extra options {:?}",
-            library.display(), version.0, version.1, source.len(), super::nvrtc::extra_opts());
+        anyhow::ensure!(super::nvrtc::extra_opts().trim().is_empty(), "unset STRATA_NVRTC_OPTS for RS02");
+        anyhow::ensure!(!super::llama_numerics() && super::Tune::from_env() == super::Tune::def(),
+            "RS02 requires default tiles and STRATA_LLAMA_NUMERICS unset");
+        let policy = super::KernelPolicy::for_device((6, 1), "GTX 1050", false, false, false).unwrap();
+        let mut source = policy.device_source(0, 0);
+        // Resolve every registered name in the same translation unit, without loading the module.
+        for name in policy.kernel_names() {
+            source.push_str(&format!("\nstatic_assert(sizeof(decltype(&{name})) > 0, \"missing {name}\");"));
+        }
+        eprintln!("RS02: NVRTC {}, API {}.{}, sm_61, FP16 K/V, {policy:?}, {} source bytes",
+            library.display(), version.0, version.1, source.len());
         let cubin = super::nvrtc::cubin(&source, "sm_61")?;
         anyhow::ensure!(!cubin.is_empty(), "NVRTC returned an empty sm_61 cubin");
         eprintln!("RS02: full sm_61 cubin, {} bytes", cubin.len());
@@ -2433,14 +2472,17 @@ mod tests {
     /// Compile-only check of the Turing (sm_75) source: m16n8k8 `mma16816`, 16-key head_dim 256 prefill tile, no m8n8k4.
     #[test]
     fn nvrtc_compiles_full_source_for_sm75() {
-        if !super::nvrtc::present() { return; }
+        if !super::nvrtc::present() {
+            eprintln!("skipping: NVRTC library not present");
+            return;
+        }
         super::nvrtc::cubin(&super::source(0, 0, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 must compile: {e:#}"));
         super::nvrtc::cubin(&super::source(1, 1, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q8 must compile: {e:#}"));
         super::nvrtc::cubin(&super::source(2, 2, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q4 must compile: {e:#}"));
         super::nvrtc::cubin(&super::source(3, 3, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_q2 must compile: {e:#}"));
         super::nvrtc::cubin(&super::source(4, 4, false), "sm_75").unwrap_or_else(|e| panic!("sm_75 kv_turbo4 must compile: {e:#}"));
         // The GTX 16 build: the CUDA-core branch of mma16816 on sm_75 (see `turing_fma`).
-        let fma = super::device_source(0, 0, false, true);
+        let fma = super::KernelPolicy::for_device((7, 5), "GTX 1650", false, false, false).unwrap().device_source(0, 0);
         super::nvrtc::cubin(&fma, "sm_75").unwrap_or_else(|e| panic!("sm_75 MMA_FMA (GTX 16) must compile: {e:#}"));
     }
 
@@ -2480,15 +2522,49 @@ mod tests {
     #[test]
     fn cubin_cache_key_changes_with_mma_fma() {
         // The chain `Gpu::new` follows: a GTX 16 name picks the CUDA-core branch, the source it compiles carries the
-        // define (and differs only by it from an RTX 20 card's), and its cubin gets its own cache key, so a GTX 16 card
+        // policy defines (the only source differences from an RTX 20 card), and its own cache key, so a GTX 16 card
         // can't load the tensor-core cubin.
-        let (fma, tc) = (super::turing_fma("NVIDIA GeForce GTX 1660 SUPER", (7, 5), false, false),
-            super::turing_fma("NVIDIA GeForce RTX 2070", (7, 5), false, false));
-        let (a, b) = (super::device_source(0, 0, false, fma), super::device_source(0, 0, false, tc));
-        assert!(a.starts_with("#define MMA_FMA 1\n"), "the GTX 16 source must carry the define");
-        assert!(!b.contains("#define MMA_FMA"), "an RTX 20 card's source must not");
-        assert_eq!(&a["#define MMA_FMA 1\n".len()..], b, "the define is the only difference");
+        let source_for = |name| super::KernelPolicy::for_device((7, 5), name, false, false, false).unwrap().device_source(0, 0);
+        let (a, b) = (source_for("NVIDIA GeForce GTX 1660 SUPER"), source_for("NVIDIA GeForce RTX 2070"));
+        let flags = "#define MMA_FMA 1\n#define DP4A_PREFILL 1\n#define ATTN_F16X2 1\n";
+        assert_eq!(a.strip_prefix(flags), Some(b.as_str()));
+        assert!(!b.contains("#define MMA_FMA"));
         assert_ne!(super::cache_key(&a, "sm_75", "12.4"), super::cache_key(&b, "sm_75", "12.4"));
+    }
+
+    #[test]
+    fn rs02_kernel_policy() {
+        use super::{GemmMath::*, KernelPolicy};
+        let policy = |cc, name, fma, keep, no_dp4a| KernelPolicy::for_device(cc, name, fma, keep, no_dp4a).unwrap();
+        let pascal = policy((6, 1), "GTX 1050", false, false, false);
+        assert_eq!(pascal, KernelPolicy { gemm: Fp32Fma, int8_mma: false, dp4a_prefill: false, attention_f16x2: false });
+        assert_eq!(policy((6, 1), "GTX 1050", true, true, true), pascal);
+        assert!(KernelPolicy::for_device((6, 0), "P100", false, false, false).is_none());
+        let src = pascal.device_source(0, 0);
+        for flag in ["MMA_FMA 1", "GEMM_TC 0", "K_MODE 0", "V_MODE 0"] {
+            assert!(src.lines().any(|l| l.trim() == format!("#define {flag}")));
+        }
+        assert!(!src.contains("#define DP4A_PREFILL 1") && !src.contains("#define ATTN_F16X2 1"));
+        assert_eq!(pascal.kernel_names(), super::kernel_names_with(false, false));
+        assert!(super::arch_support_error((6, 1), (13, 0)).unwrap().contains("sm_61"));
+        assert!(super::arch_support_error((6, 1), (12, 9)).is_none());
+        assert_eq!(policy((7, 0), "V100", false, false, false).gemm, VoltaMma884);
+        assert_eq!(policy((7, 0), "V100", true, false, false), pascal);
+        assert_eq!(policy((7, 5), "T4", false, false, false).gemm, TensorCore);
+        let tu = policy((7, 5), "GTX 1650", false, false, true);
+        assert!(tu.attention_f16x2 && !tu.dp4a_prefill && tu.gemm == Fp32Fma);
+        assert!(policy((7, 5), "GTX 1650", false, false, false).dp4a_prefill);
+        assert_eq!(policy((8, 6), "RTX", true, false, false),
+            KernelPolicy { gemm: TensorCore, int8_mma: true, dp4a_prefill: false, attention_f16x2: false });
+    }
+
+    #[test]
+    fn rs02_hd256_exceeds_pascal_block_limit() {
+        let limit = 49_152;
+        assert_eq!(super::attn_prefill_smem(256), 72_704);
+        assert_eq!(super::attn_prefill_smem_bk(256, 16), 53_760);
+        assert!(super::attn_prefill_smem_bk(256, 16) > limit);
+        assert!(super::attn_prefill_smem(128) <= limit);
     }
 
     #[test]
