@@ -2397,6 +2397,8 @@ impl Backend for Gpu {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
+
     /// `pin_host`'s GeForce fallback: the pages of a read-only file mapping become private anonymous pages at the
     /// same addresses with the same bytes, and writable (no device needed).
     #[cfg(target_os = "linux")]
