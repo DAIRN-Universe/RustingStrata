@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import tomllib
 
@@ -27,6 +28,12 @@ CC_MINOR = 76
 SHARED_PER_BLOCK = 8
 SHARED_PER_SM = 81
 SHARED_PER_BLOCK_OPTIN = 97
+
+VERSION_TOOLS = (
+    "rustc", "cargo", "gcc", "g++", "ld", "cmake", "ninja", "nvidia-smi",
+    "nvcc", "ptxas", "cuobjdump", "nvdisasm", "gdb", "cuda-gdb", "compute-sanitizer",
+    "nsys", "nvprof", "ncu", "perf", "llama-cli", "llama-bench", "llama-perplexity",
+)
 
 
 def command(*args):
@@ -112,7 +119,7 @@ def inspect_driver(ordinal, arch):
         raise RuntimeError(f"CUDA device {ordinal} is sm_{major}{minor}, requested {arch}")
 
 
-def compile_cubin(path, arch):
+def load_nvrtc(path):
     if not path or not Path(path).is_absolute():
         raise ValueError("use --nvrtc or STRATA_NVRTC with an absolute path to libnvrtc.so.12")
     path = Path(path).resolve(strict=True)
@@ -124,6 +131,21 @@ def compile_cubin(path, arch):
     print(f"NVRTC version: {major.value}.{minor.value}")
     if major.value != 12:
         raise RuntimeError("this Pascal probe requires NVRTC 12.x")
+    return lib
+
+
+def inspect_tools(nvrtc_path):
+    for tool in VERSION_TOOLS:
+        executable = shutil.which(tool)
+        if executable is None:
+            print(f"UNAVAILABLE {tool}: not on PATH")
+            continue
+        probe(tool, lambda: command(str(Path(executable).absolute()), "--version"), required=False)
+    probe("NVRTC version", lambda: load_nvrtc(nvrtc_path), required=False)
+
+
+def compile_cubin(path, arch, cubin_out):
+    lib = load_nvrtc(path)
 
     program = c.c_void_p()
     create = bind(lib, "nvrtcCreateProgram", P_HANDLE, STRING, STRING, c.c_int,
@@ -151,6 +173,10 @@ def compile_cubin(path, arch):
         cubin = c.create_string_buffer(size.value)
         check(bind(lib, "nvrtcGetCUBIN", c.c_void_p, BUFFER)(program, cubin), "nvrtcGetCUBIN")
         print(f"Standalone cubin for {arch}: {size.value} bytes")
+        if cubin_out is not None:
+            with cubin_out.open("xb") as output:
+                output.write(cubin.raw)
+            print(f"Cubin saved for disassembly: {cubin_out}")
     finally:
         check(destroy(c.byref(program)), "nvrtcDestroyProgram")
 
@@ -160,13 +186,22 @@ def main():
     parser.add_argument("--arch", choices=("sm_61", "sm_60"), default="sm_61")
     parser.add_argument("--device", type=int, default=0, help="CUDA ordinal after CUDA_VISIBLE_DEVICES filtering")
     parser.add_argument("--nvrtc", default=os.environ.get("STRATA_NVRTC"), help="absolute path to libnvrtc.so.12")
-    parser.add_argument("--compile-only", action="store_true", help="skip Rust and device checks")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--compile-only", action="store_true", help="skip Rust and device checks")
+    mode.add_argument("--tools-only", action="store_true", help="report tool paths and versions without compiling")
+    parser.add_argument("--cubin-out", type=Path, help="save the minimal cubin to a new file")
     args = parser.parse_args()
+    if args.tools_only and args.cubin_out is not None:
+        parser.error("--cubin-out requires a compilation run")
 
     print(f"RS01 {datetime.now(timezone.utc).isoformat()} {args.arch}")
     print(f"Host: {platform.platform()}; Python {platform.python_version()}")
     print(f"CUDA_VISIBLE_DEVICES: {os.environ.get('CUDA_VISIBLE_DEVICES', '<unset>')}")
     probe("checkout SHA", lambda: command("git", "rev-parse", "HEAD"), required=False)
+    if args.tools_only:
+        inspect_tools(args.nvrtc)
+        print("SKIP compilation, CUDA device checks and GPU tests (--tools-only)")
+        return 0
     results = []
     if args.compile_only:
         print("SKIP Rust, Cargo, NVIDIA driver and hardware checks (--compile-only)")
@@ -177,7 +212,8 @@ def main():
         results.append(probe("NVIDIA driver and VRAM via nvidia-smi", lambda: command(
             "nvidia-smi", "--query-gpu=index,pci.bus_id,name,driver_version,memory.total,memory.free", "--format=csv")))
         results.append(probe("CUDA device attributes", lambda: inspect_driver(args.device, args.arch)))
-    results.append(probe(f"NVRTC minimal cubin for {args.arch}", lambda: compile_cubin(args.nvrtc, args.arch)))
+    results.append(probe(f"NVRTC minimal cubin for {args.arch}",
+                         lambda: compile_cubin(args.nvrtc, args.arch, args.cubin_out)))
     print("SKIP CUDA module load, kernel execution and engine tests (outside probe scope)")
     failed = results.count(False)
     print(f"RS01 summary: {failed} failed required checks")
