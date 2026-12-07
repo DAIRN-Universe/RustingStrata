@@ -14,6 +14,18 @@ use std::sync::Arc;
 mod host_share;
 mod nvrtc;
 
+#[cfg(test)]
+#[path = "../../tests/common/attention_reference.rs"]
+mod attention_reference;
+#[cfg(test)]
+mod pascal_attention_test;
+
+#[cfg(test)]
+use crate::{quant, weights};
+#[cfg(test)]
+#[path = "../../tests/common/quant_reference.rs"]
+mod quant_reference;
+
 pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
@@ -841,7 +853,6 @@ fn load_pascal_module(device: usize) -> anyhow::Result<(Arc<CudaContext>, HashMa
     let stat = attn.shared_size_bytes()? as usize;
     let budget = baseline as usize - stat;
     let need = attn_prefill_smem(256);
-    anyhow::ensure!(need > budget, "expected HD=256 prefill to exceed the sm_61 shared memory budget");
     crate::say!("RS03-A: full module loaded, 470 CUDA functions resolved; attn_prefill_256 needs {need} B dynamic, budget {budget} B after {stat} B static");
     Ok((ctx, fns, cache_hit))
 }
@@ -966,16 +977,20 @@ impl Gpu {
         Self::mmq(ty) || (self.dp4a_gemm && matches!(ty, GgmlType::IQ2XS | GgmlType::IQ2S) && std::env::var_os("STRATA_MMQ").is_none())
     }
 
-    fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
-        // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
-        if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
-        if n_tiles == 0 { return Ok(()); }
+    fn gemm_grid(rows: usize, n_tiles: usize, has_tiles: bool, nd: usize) -> ((u32, u32), bool) {
         let grid = (rows.div_ceil(64) as u32, n_tiles as u32);
         // A dense GEMM of few blocks (hc_*_inject: 4 rows, 8 blocks) runs as gemms_*/gemmis_*, 32 positions a block
         // instead of 128: four times the blocks, the same sums.
         // So does one of at most 32 positions (batched decode): the same blocks, a quarter of the positions in each.
-        let sm = tiles == 0 && (grid.0 * grid.1 < 112 || nd <= 32);
-        let grid = if sm { (grid.0, nd.div_ceil(32) as u32) } else { grid };
+        let sm = !has_tiles && (grid.0 * grid.1 < 112 || nd <= 32);
+        (if sm { (grid.0, nd.div_ceil(32) as u32) } else { grid }, sm)
+    }
+
+    fn gemm_raw(&self, ty: GgmlType, rows: usize, cols: usize, tiles: u64, n_tiles: usize, wd: u64, nd: usize, x: u64, x_stride: usize, n_x: usize, xrow: u64, y: u64, y_stride: usize, act: i32, w_scale: f32) -> anyhow::Result<()> {
+        // Partial super-blocks (Q2_0's 640 columns, BF16's 320) are fine: K steps are 64 deep.
+        if cols % 64 != 0 { bail!("{} matrix with {cols} columns: GEMM needs a multiple of 64", ty.name()); }
+        if n_tiles == 0 { return Ok(()); }
+        let (grid, sm) = Self::gemm_grid(rows, n_tiles, tiles != 0, nd);
         let moe_gate = act & MOE_GATE_X != 0;
         let (same, batched, act) = (act & SAME_X != 0, act & BATCHED != 0, act & 3);
         // Inside `batch` each launch takes the next stream (`st`). An op of several launches (split K and its sum,
@@ -2652,6 +2667,103 @@ mod tests {
             anyhow::ensure!(value == expected, "CUDA add at index {i}: got {value}, expected {expected}");
         }
         eprintln!("RS03-B: CUDA add synchronized and read back; {N} results match CPU, {} padding values intact", PADDED - N);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real SM 6.1 hardware and the RS03-A cubin cache"]
+    fn rs03_c_executes_pascal_dp4a_gemv() -> anyhow::Result<()> {
+        use super::{GgmlType, Gpu, quant_reference::*};
+        use crate::weights::Tensor;
+        use cudarc::driver::PushKernelArg;
+
+        const ROWS: usize = 42;
+        let (ctx, fns, cache_hit) = super::load_pascal_module(0)?;
+        anyhow::ensure!(cache_hit, "RS03-C requires a cache hit on the RS03-A cubin");
+        let stream = ctx.new_stream().context("create GEMV CUDA stream")?;
+
+        for (ty, cols) in [
+            (GgmlType::Q2_0, 2560), (GgmlType::Q2_0, 640), (GgmlType::Q2_0, 320),
+            (GgmlType::PTQ1_0, 2560), (GgmlType::PTQ1_0, 640),
+        ] {
+            let (ncols, name) = Gpu::gemv_cols("gemv", ty, cols)?;
+            let gemv = fns.get(&name).with_context(|| format!("missing CUDA kernel {name}"))?;
+            let (launch_cfg, rpw) = Gpu::gemv_cfg(ty, ROWS, cols, 1);
+            let data = random_tensor(ty, ROWS, cols, cols as u32 + ty as u32);
+            let tensor = Tensor { ty, cols, rows: ROWS, data: &data, scale: 1.0 };
+            let x = xs(cols + 5)[5..].to_vec();
+            anyhow::ensure!(x.iter().any(|&v| v < 0.0) && x.iter().any(|&v| v > 0.0),
+                "{name} cols {cols}: GEMV input must exercise both signs");
+            let mut want = vec![0.0f32; ROWS];
+            tensor.matvec(&as_seen(ty, &x), &mut want);
+            anyhow::ensure!(want.iter().all(|v| v.is_finite()), "{name} cols {cols}: non-finite CPU reference");
+
+            let w = stream.clone_htod(data.as_slice()).context("upload GEMV weights")?;
+            let dx = stream.clone_htod(x.as_slice()).context("upload GEMV input")?;
+            let unwritten = [f32::NAN; ROWS];
+            let mut dy = stream.clone_htod(&unwritten[..]).context("allocate GEMV output")?;
+            let rows = ROWS as i32;
+            let (xq, w2, y2, rows2, scale) = (0u64, 0i64, 0i64, 0i32, tensor.scale);
+            let mut launch = stream.launch_builder(gemv);
+            launch.arg(&w).arg(&dx).arg(&mut dy).arg(&rows).arg(&ncols).arg(&rpw)
+                .arg(&xq).arg(&w2).arg(&y2).arg(&rows2).arg(&scale).arg(&scale);
+            // SAFETY: buffers match the dense GEMV ABI and dimensions. Null xq selects in-kernel quantization.
+            unsafe { launch.launch(launch_cfg) }.with_context(|| format!("launch {name} cols {cols}"))?;
+            stream.synchronize().with_context(|| format!("synchronize {name} cols {cols}"))?;
+            let got = stream.clone_dtoh(&dy).context("read GEMV result")?;
+            anyhow::ensure!(got.iter().all(|v| v.is_finite()), "{name} cols {cols}: non-finite CUDA result");
+            let err = rel_l2(&got, &want);
+            anyhow::ensure!(err <= GEMV_REL_L2_TOLERANCE, "{name} cols {cols}: relative L2 error {err:.3e}");
+            eprintln!("RS03-C: {name} cols {cols}, {ROWS} finite results, relative L2 error {err:.3e}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real SM 6.1 hardware and the RS03-A cubin cache"]
+    fn rs03_d_executes_pascal_fma_gemm() -> anyhow::Result<()> {
+        use super::{GEMM_BM, GgmlType, Gpu, cfg, kname};
+        use super::quant_reference::{GEMM_REL_L2_TOLERANCE, f16r, prefill_f16_reference, random_tensor, rel_l2, xs};
+        use crate::weights::Tensor;
+        use cudarc::driver::PushKernelArg;
+
+        let (ctx, fns, cache_hit) = super::load_pascal_module(0)?;
+        anyhow::ensure!(cache_hit, "RS03-D requires a cache hit on the RS03-A cubin");
+        let stream = ctx.new_stream().context("create GEMM CUDA stream")?;
+
+        for (ty, tail) in [(GgmlType::Q2_0, 320), (GgmlType::PTQ1_0, 640)] {
+            for (m, rows, cols) in [(32usize, 64, 256), (35, 67, tail), (129, 3521, 128)] {
+                let (grid, small) = Gpu::gemm_grid(rows, m.div_ceil(GEMM_BM), false, m);
+                let name = kname(if small { "gemms" } else { "gemm" }, ty);
+                let gemm = fns.get(&name).with_context(|| format!("missing CUDA kernel {name}"))?;
+                let case = format!("{name} M={m} N={rows} K={cols}");
+                let data = random_tensor(ty, rows, cols, cols as u32 + ty as u32);
+                let tensor = Tensor { ty, cols, rows, data: &data, scale: 1.0 };
+                let x = xs(m * cols);
+                anyhow::ensure!(x.iter().any(|&v| v < 0.0) && x.iter().any(|&v| v > 0.0),
+                    "{case}: GEMM input must exercise both signs");
+                let want = prefill_f16_reference(&tensor, &x, f16r);
+                anyhow::ensure!(want.iter().all(|v| v.is_finite()), "{case}: non-finite CPU reference");
+
+                let w = stream.clone_htod(data.as_slice()).context("upload GEMM weights")?;
+                let dx = stream.clone_htod(x.as_slice()).context("upload GEMM input")?;
+                let unwritten = vec![f32::NAN; m * rows];
+                let mut dy = stream.clone_htod(unwritten.as_slice()).context("allocate GEMM output")?;
+                let (tiles, nd, x_stride, xrow) = (0u64, m as i32, cols as i32, 0u64);
+                let (y_stride, n64, act, scale) = (rows as i32, (cols / 64) as i32, 0i32, tensor.scale);
+                let mut launch = stream.launch_builder(gemm);
+                launch.arg(&tiles).arg(&w).arg(&nd).arg(&dx).arg(&x_stride).arg(&xrow)
+                    .arg(&mut dy).arg(&y_stride).arg(&y_stride).arg(&n64).arg(&act).arg(&scale);
+                // SAFETY: null tiles/xrow select dense GEMM. Buffers and scalar arguments match its ABI.
+                unsafe { launch.launch(cfg(grid, 2 * GEMM_BM as u32, 0)) }.with_context(|| format!("launch {case}"))?;
+                stream.synchronize().with_context(|| format!("synchronize {case}"))?;
+                let got = stream.clone_dtoh(&dy).context("read GEMM result")?;
+                anyhow::ensure!(got.iter().all(|v| v.is_finite()), "{case}: non-finite CUDA result");
+                let err = rel_l2(&got, &want);
+                anyhow::ensure!(err <= GEMM_REL_L2_TOLERANCE, "{case}: relative L2 error {err:.3e}");
+                eprintln!("RS03-D: {case}, {} finite results, relative L2 error {err:.3e}", got.len());
+            }
+        }
         Ok(())
     }
 
