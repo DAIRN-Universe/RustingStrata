@@ -4,7 +4,7 @@
 use crate::quant::{GgmlType, tables::*};
 use anyhow::{Context, bail};
 use crate::backend::{BATCHED, Backend, Buf, DeviceTimer, MOE_GATE_X, PrefillRead, SAME_X};
-use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, LaunchConfig, PushKernelArg, result, sys};
+use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, LaunchConfig, PushKernelArg, result, sys};
 use cudarc::nvrtc::Ptx;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -428,12 +428,15 @@ pub(crate) fn attn_prefill_gather_smem(g: usize, hd: usize) -> usize {
 /// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 device must be compiled by NVRTC 12.x; saying it here keeps NVRTC's own
 /// `invalid value for --gpu-architecture` from being the first thing the user sees.
 fn arch_support_error(cc: (i32, i32), nvrtc: (i32, i32)) -> Option<String> {
+    if cc == (6, 1) && nvrtc.0 < 12 {
+        return Some(format!("NVRTC {}.{} is outside the experimental sm_61 policy; use NVRTC 12.x", nvrtc.0, nvrtc.1));
+    }
     (cc < (7, 5) && nvrtc.0 >= 13).then(|| format!(
         "NVRTC {}.{} cannot compile for sm_{}{}: 13.x removed targets older than sm_75; install toolkit/NVRTC 12.x",
         nvrtc.0, nvrtc.1, cc.0, cc.1))
 }
 
-/// The execution floor stays at Volta until Pascal module loading and launches are validated.
+/// The model execution floor stays at Volta until Pascal launches are guarded and validated.
 fn min_arch_error(name: &str, cc: (i32, i32)) -> Option<String> {
     (cc < (7, 0)).then(|| format!(
         "{name} is sm_{}{}: the CUDA backend requires sm_70 or newer (Volta, Turing, Ampere and later); \
@@ -475,7 +478,7 @@ fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool
 enum GemmMath { VoltaMma884, TensorCore, Fp32Fma }
 
 /// Quantized decode requires native DP4A on every CUDA target. The exact 6.1
-/// match admits GP10x to source generation only. Gpu::new gates execution.
+/// match admits GP10x to the experimental module probe. Gpu::new gates execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct KernelPolicy {
     gemm: GemmMath,
@@ -655,8 +658,12 @@ fn cache_key(src: &str, arch: &str, nvrtc: &str) -> u64 {
 /// unlike PTX, needs no driver JIT at load (~6 s per start whenever the driver's own JIT cache missed). The hash
 /// covers `(src, arch, NVRTC version)`; when NVRTC cannot be loaded the tag is `"unverified"`, so a cache entry is
 /// no longer reusable and the run reports the missing library instead of silently reusing a cubin.
-fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
+/// The boolean is true when the cubin was read from disk.
+fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<(Ptx, bool)> {
     let nvrtc = nvrtc::version();
+    if cc == (6, 1) && nvrtc.is_none() {
+        return Err(nvrtc::missing()).context("sm_61 requires a verified NVRTC 12.x version");
+    }
     // A device/NVRTC mismatch is fatal: no "CUDA init" context, or `backend::open` and the tests swallow it as a skip.
     if let Some(nv) = nvrtc {
         if let Some(msg) = arch_support_error(cc, nv) {
@@ -672,7 +679,8 @@ fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
     if let Ok(b) = std::fs::read(&path) {
         // Refresh mtime so pruning below keeps a cubin that is still in use.
         let _ = std::fs::File::options().append(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-        return Ok(Ptx::from_binary(b));
+        if cc == (6, 1) { crate::say!("sm_61 cubin cache hit: {} bytes ({})", b.len(), path.display()); }
+        return Ok((Ptx::from_binary(b), true));
     }
     // "CUDA init" lets `backend::open` fall back to Vulkan.
     if !nvrtc::present() { return Err(nvrtc::missing()).context("CUDA init"); }
@@ -680,7 +688,8 @@ fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<Ptx> {
     crate::say!("compiling CUDA kernels for {arch} with NVRTC {tag} (first run only, ~15 s)");
     let b = nvrtc::cubin(src, arch)?;
     let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &b));
-    Ok(Ptx::from_binary(b))
+    if cc == (6, 1) { crate::say!("sm_61 cubin compiled: {} bytes ({})", b.len(), path.display()); }
+    Ok((Ptx::from_binary(b), false))
 }
 
 /// Delete cached `.ptx`/`.cubin` files in `dir` not used for `age`; every kernel edit leaves a stale file behind.
@@ -744,14 +753,99 @@ pub fn device_uuids() -> Vec<Option<[u8; 16]>> {
     }).collect()
 }
 
+fn cuda_context(device: usize) -> anyhow::Result<Arc<CudaContext>> {
+    if !unsafe { sys::is_culib_present() } {
+        return Err(anyhow::anyhow!(if cfg!(windows) { "no NVIDIA driver (nvcuda.dll)" } else { "no NVIDIA driver (libcuda.so)" })).context("CUDA init");
+    }
+    CudaContext::new(device).context("CUDA init")
+}
+
+fn load_functions(module: &Arc<CudaModule>, policy: KernelPolicy, cc: (i32, i32), optin: usize)
+    -> anyhow::Result<HashMap<String, CudaFunction>>
+{
+    let pascal = cc == (6, 1);
+    let turing = !policy.int8_mma && cc >= (7, 5);
+    let mut fns = HashMap::new();
+    // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
+    let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
+    let carveout_mode = carveout_mode();
+    for n in policy.kernel_names() {
+        let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
+        let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
+        if pascal {
+            // SM 6.1 has no opt-in headroom beyond the baseline block limit.
+            let dynamic = f.get_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)
+                .with_context(|| format!("dynamic shared memory limit of {n}"))?;
+            anyhow::ensure!(dynamic >= 0 && stat + dynamic as usize <= optin,
+                "{n}: {stat} B static plus {dynamic} B max dynamic shared memory exceeds the {optin} B block budget");
+            anyhow::ensure!(f.binary_version().with_context(|| format!("binary version of {n}"))? == 61,
+                "{n} was not compiled for sm_61");
+            fns.insert(n, f);
+            continue;
+        }
+        let need = dyn_shmem_need(&n);
+        // Turing (64 KB shared memory) runs the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
+        let need = match need { Some((fam, _)) if n == "attn_prefill_256" && turing => Some((fam, attn_prefill_smem_bk(256, 16))), x => x };
+        let set = need.and_then(|(_, need)| dyn_shmem_optin(need, stat, optin));
+        if let Some(v) = set {
+            f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v as i32)
+                .with_context(|| format!("set dynamic shared memory on {n}: {stat} B static, {optin} B device opt-in"))?;
+        }
+        // The preferred carveout is a Volta knob (128 KiB unified L1/shared, 96 KiB max shared): sm_80+ keeps the
+        // driver default so its codegen and cache split stay exactly as before (AGENTS.md).
+        let co = if cc.0 < 8 { carveout_for(&n, need.map(|(_, v)| v), stat, optin, carveout_mode) } else { None };
+        if let Some(p) = co {
+            f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, p)
+                .with_context(|| format!("set preferred carveout on {n}: {p}% of {optin} B"))?;
+        }
+        if let Some((family, _)) = need {
+            let e = smem.entry(family).or_insert((stat, None, None));
+            e.0 = e.0.max(stat);
+            e.1 = e.1.max(set);
+            e.2 = e.2.max(co);
+        }
+        fns.insert(n, f);
+    }
+    for (family, (stat, set, co)) in &smem { crate::detail!("{}", smem_log(family, optin, *stat, *set, *co)); }
+    Ok(fns)
+}
+
+/// Load and inspect the full SM 6.1 module under `STRATA_EXPERIMENTAL_PASCAL=1`.
+/// Returns whether the cubin came from disk. The probe owns its CUDA context and
+/// drops all function handles before returning.
+pub fn probe_pascal_module(device: usize) -> anyhow::Result<bool> {
+    anyhow::ensure!(std::env::var("STRATA_EXPERIMENTAL_PASCAL").as_deref() == Ok("1"),
+        "the Pascal module probe requires STRATA_EXPERIMENTAL_PASCAL=1");
+    let ctx = cuda_context(device)?;
+    let cc = ctx.compute_capability()?;
+    anyhow::ensure!(cc == (6, 1), "the Pascal module probe requires sm_61, found sm_{}{}", cc.0, cc.1);
+    let name = ctx.name()?;
+    let baseline = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?;
+    let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?;
+    anyhow::ensure!(baseline == 49_152 && optin == baseline,
+        "unexpected sm_61 shared memory limits: {baseline} B baseline, {optin} B opt-in");
+    crate::say!("RS03-A: CUDA context on device {device} ({name}), sm_61, {baseline} B baseline / {optin} B opt-in");
+
+    let policy = KernelPolicy::for_device(cc, &name, false, false, false).context("no sm_61 kernel policy")?;
+    let src = policy.device_source(0, 0);
+    let (image, cache_hit) = ptx(&src, "sm_61", cc)?;
+    let module = ctx.load_module(image).context("load full sm_61 cubin")?;
+    let fns = load_functions(&module, policy, cc, baseline as usize)?;
+    anyhow::ensure!(fns.len() == 470, "expected 470 sm_61 functions, resolved {}", fns.len());
+    let attn = fns.get("attn_prefill_256").context("missing attn_prefill_256")?;
+    let stat = attn.shared_size_bytes()? as usize;
+    let budget = baseline as usize - stat;
+    let need = attn_prefill_smem(256);
+    anyhow::ensure!(need > budget, "expected HD=256 prefill to exceed the sm_61 shared memory budget");
+    crate::say!("RS03-A: full module loaded, 470 CUDA functions resolved; attn_prefill_256 needs {need} B dynamic, budget {budget} B after {stat} B static");
+    Ok(cache_hit)
+}
+
 impl Gpu {
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
         let (kv_k_mode, kv_v_mode) = (kv_k_mode(), kv_v_mode());
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");
-        if !unsafe { sys::is_culib_present() } {
-            return Err(anyhow::anyhow!(if cfg!(windows) { "no NVIDIA driver (nvcuda.dll)" } else { "no NVIDIA driver (libcuda.so)" })).context("CUDA init");
-        }
-        let ctx = CudaContext::new(device).context("CUDA init")?;
+        let ctx = cuda_context(device)?;
         unsafe { ctx.disable_event_tracking() };
         let (maj, min) = ctx.compute_capability()?;
         // "CUDA init" so that `backend::open` falls back to Vulkan (naming this error) and the tests skip the backend.
@@ -768,7 +862,8 @@ impl Gpu {
         crate::say!("{}", device_log(device, &name, arch, (maj, min), policy.gemm == GemmMath::Fp32Fma));
         let stream = ctx.new_stream()?;
         let src = policy.device_source(kv_k_mode, kv_v_mode);
-        let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
+        let (image, _) = ptx(&src, arch, (maj, min))?;
+        let module = ctx.load_module(image).context("load cubin")?;
         let int8_mma = policy.int8_mma;
         let i8_gemm = int8_mma;
         let dp4a_gemm = policy.dp4a_prefill;
@@ -777,37 +872,7 @@ impl Gpu {
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
         let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize;
-        let mut fns = HashMap::new();
-        // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
-        let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
-        let carveout_mode = carveout_mode();
-        for n in policy.kernel_names() {
-            let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
-            let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
-            let need = dyn_shmem_need(&n);
-            // Turing (64 KB shared memory) runs the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
-            let need = match need { Some((fam, _)) if n == "attn_prefill_256" && turing => Some((fam, attn_prefill_smem_bk(256, 16))), x => x };
-            let set = need.and_then(|(_, need)| dyn_shmem_optin(need, stat, optin));
-            if let Some(v) = set {
-                f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, v as i32)
-                    .with_context(|| format!("set dynamic shared memory on {n}: {stat} B static, {optin} B device opt-in"))?;
-            }
-            // The preferred carveout is a Volta knob (128 KiB unified L1/shared, 96 KiB max shared): sm_80+ keeps the
-            // driver default so its codegen and cache split stay exactly as before (AGENTS.md).
-            let co = if maj < 8 { carveout_for(&n, need.map(|(_, v)| v), stat, optin, carveout_mode) } else { None };
-            if let Some(p) = co {
-                f.set_attribute(sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, p)
-                    .with_context(|| format!("set preferred carveout on {n}: {p}% of {optin} B"))?;
-            }
-            if let Some((family, _)) = need {
-                let e = smem.entry(family).or_insert((stat, None, None));
-                e.0 = e.0.max(stat);
-                e.1 = e.1.max(set);
-                e.2 = e.2.max(co);
-            }
-            fns.insert(n, f);
-        }
-        for (family, (stat, set, co)) in &smem { crate::detail!("{}", smem_log(family, optin, *stat, *set, *co)); }
+        let mut fns = load_functions(&module, policy, (maj, min), optin)?;
         let flags = InkFlags::from_env();
         if kv_k_mode == 1 && kv_v_mode == 1 && flags.attn_q8_hd128 {
             let name = "ink_attn_q8_hd128";
@@ -2533,6 +2598,24 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires real SM 6.1 hardware and a fresh XDG_CACHE_HOME"]
+    fn rs03_a_loads_pascal_module() -> anyhow::Result<()> {
+        let device = 0;
+        anyhow::ensure!(std::env::var_os("XDG_CACHE_HOME").is_some_and(|path| !path.is_empty()),
+            "set XDG_CACHE_HOME to a fresh directory");
+        let cache = crate::expert_cache::cache_dir();
+        anyhow::ensure!(!cache.exists(), "use a fresh cache directory: {}", cache.display());
+        anyhow::ensure!(!super::probe_pascal_module(device)?, "first module load must compile the cubin");
+        anyhow::ensure!(super::probe_pascal_module(device)?, "second module load must reuse the cached cubin");
+        let model_error = super::Gpu::new(device).err().context("ordinary Pascal backend must be rejected")?;
+        let message = format!("{model_error:#}");
+        anyhow::ensure!(message.contains("sm_61") && message.contains("requires sm_70"),
+            "expected the sm_61 execution gate, got {model_error:#}");
+        eprintln!("RS03-A: ordinary CUDA backend rejected sm_61");
+        Ok(())
+    }
+
+    #[test]
     fn rs02_kernel_policy() {
         use super::{GemmMath::*, KernelPolicy};
         let policy = |cc, name, fma, keep, no_dp4a| KernelPolicy::for_device(cc, name, fma, keep, no_dp4a).unwrap();
@@ -2546,6 +2629,7 @@ mod tests {
         }
         assert!(!src.contains("#define DP4A_PREFILL 1") && !src.contains("#define ATTN_F16X2 1"));
         assert_eq!(pascal.kernel_names(), super::kernel_names_with(false, false));
+        assert!(super::arch_support_error((6, 1), (11, 8)).unwrap().contains("sm_61"));
         assert!(super::arch_support_error((6, 1), (13, 0)).unwrap().contains("sm_61"));
         assert!(super::arch_support_error((6, 1), (12, 9)).is_none());
         assert_eq!(policy((7, 0), "V100", false, false, false).gemm, VoltaMma884);
