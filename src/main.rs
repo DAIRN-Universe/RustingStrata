@@ -4241,6 +4241,19 @@ fn dry_breakers(tok: &Tokenizer, model: &str) -> std::sync::Arc<Vec<bool>> {
     b
 }
 
+// Reserve one output slot for the token being fed unless it was already emitted.
+fn mtp_draft_budget(limit: usize, emitted: usize, token_emitted: bool) -> usize {
+    limit - emitted - (!token_emitted) as usize
+}
+
+#[test]
+fn mtp_draft_budget_counts_the_first_token_once() {
+    assert_eq!(mtp_draft_budget(1, 1, true), 0);
+    assert_eq!(mtp_draft_budget(4, 1, true), 3);
+    assert_eq!(mtp_draft_budget(4, 2, false), 1);
+    assert_eq!(mtp_draft_budget(4, 3, false), 0);
+}
+
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
 /// When `think_cap` is `Some((start_open, budget))` with `budget > 0`, forces `</think>\n\n` once `out.len() >= budget`
 /// while still inside a `<think>` block so the model proceeds directly to the answer.
@@ -4296,7 +4309,8 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             }
             Runner::Gpu(g) if free && mtp => {
                 // No drafts past the token limit: the state kept for the next turn ends where the reply does.
-                let cap = if g.has_dflash() || g.has_ext_draft() { g.k } else { g.k.min(n - out.len() - 1) };
+                let cap = if g.has_dflash() || g.has_ext_draft() { g.k }
+                    else { g.k.min(mtp_draft_budget(n, out.len(), first)) };
                 // The last token, whitespace: the next history trims it, so the state kept for it stays before it.
                 if cap == 0 && !g.has_dflash() && !g.has_ext_draft() && tok.decode(&[next]).is_ok_and(|s| !s.is_empty() && s.trim().is_empty()) {
                     if !first {
