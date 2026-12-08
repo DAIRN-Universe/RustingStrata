@@ -859,7 +859,8 @@ fn load_pascal_module(device: usize) -> anyhow::Result<(Arc<CudaContext>, HashMa
     let (image, cache_hit) = ptx(&src, "sm_61", cc)?;
     let module = ctx.load_module(image).context("load full sm_61 cubin")?;
     let fns = load_functions(&module, policy, cc, baseline as usize)?;
-    anyhow::ensure!(fns.len() == 473, "expected 473 sm_61 functions, resolved {}", fns.len());
+    let expected = policy.kernel_names().len();
+    anyhow::ensure!(fns.len() == expected, "expected {expected} sm_61 functions, resolved {}", fns.len());
     for tile in pascal_prefill::TILES {
         use sys::CUfunction_attribute as Attr;
         let name = tile.name();
@@ -2405,6 +2406,8 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    // gemvq runs more than 4 rows 4 at a time; each row's sums are the same either way.
+    fn verify_rows(&self) -> usize { crate::cpu_worker::TMAX }
     fn host_share(&self) -> bool { true }
 
     fn host_is_pinned(&self, data: &[u8]) -> bool {
@@ -2828,7 +2831,8 @@ mod tests {
         let src = pascal.device_source(0, 0);
         let names = pascal.kernel_names();
         let ordinary = super::kernel_names_with(false, false);
-        assert_eq!(names.len(), 473);
+        assert_eq!(names.len(), ordinary.len() + TILES.len());
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len());
         assert_eq!(&names[..ordinary.len()], ordinary.as_slice());
         for (tile, invocation, shared) in [
             (TILES[0], "DEF_PASCAL_PREFILL(64, 32)", 16_512),

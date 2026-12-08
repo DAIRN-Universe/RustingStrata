@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on the Lenovo SM 6.1 test stand. See docs/pascal/RS04-B2.md.
+# Run on the Lenovo SM 6.1 test stand. See docs/pascal/RS04-U.md.
 set -euo pipefail
 export LC_ALL=C
 
@@ -7,9 +7,9 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'USAGE'
 Usage: bash tools/pascal/rs04-c.sh STAGE [EXPECTED_SHA]
-Stages: all, build, module, prefill, regressions, diagnostics,
+Stages: all, build, rs02, module, prefill, regressions, diagnostics,
         memcheck, initcheck, racecheck, synccheck
-Run build before module, and module before prefill, regressions or diagnostics.
+Run build before rs02 or module, and module before prefill, regressions or diagnostics.
 Settings: RS04_RUN_DIR, RS04_NVRTC, RS03_BASELINE_CUBIN, RS04_SANITIZER
 For the uncommitted RS04-B2 correction only: RS04_LOCAL_MANIFEST (see report)
 USAGE
@@ -18,7 +18,7 @@ USAGE
 stage=${1:-all}
 case "$stage" in
     -h|--help|help) usage; exit 0 ;;
-    all|build|module|prefill|regressions|diagnostics|memcheck|initcheck|racecheck|synccheck) ;;
+    all|build|rs02|module|prefill|regressions|diagnostics|memcheck|initcheck|racecheck|synccheck) ;;
     *) usage >&2; exit 2 ;;
 esac
 (( $# <= 2 )) || die 'Expected at most a stage and a full commit SHA.'
@@ -111,6 +111,8 @@ PY
     sha256sum -- "$test_bin" > "$run_dir/test-bin.sha256"
     "$test_bin" --exact --nocapture cuda::tests::rs02_kernel_policy |& tee "$logs/rs02-policy.log"
     check_one "$logs/rs02-policy.log"
+    "$test_bin" --exact --nocapture cuda::tests::rs02_hd256_exceeds_pascal_block_limit |& tee "$logs/rs02-block-limit.log"
+    check_one "$logs/rs02-block-limit.log"
     "$test_bin" --nocapture rs04_b_checks_pascal |& tee "$logs/cpu.log"
     grep -Eq '2 passed; 0 failed; 1 ignored' "$logs/cpu.log"
     {
@@ -142,10 +144,16 @@ one_test_passed() {
         ! grep -Eiq '(^|[^[:alnum:]_])skip(ped|ping)?([^[:alnum:]_]|$)' "$1"
 }
 
-test_gpu() {
+test_ignored() {
     local name=$1 logfile=$2
     "$test_bin" --exact --ignored --nocapture "$name" |& tee "$logfile"
     check_one "$logfile"
+}
+
+rs02() {
+    require_build
+    test_ignored cuda::tests::nvrtc_compiles_device_source_for_sm61 "$logs/rs02-nvrtc.log"
+    grep -Eq '^RS02: full sm_61 cubin, [1-9][0-9]* bytes$' "$logs/rs02-nvrtc.log"
 }
 
 device_info() {
@@ -168,10 +176,10 @@ module() {
     XDG_CACHE_HOME=$(mktemp -d "$run_dir/cache.XXXXXX")
     export XDG_CACHE_HOME
     printf 'New RS04 cache: %s\n' "$XDG_CACHE_HOME"
-    test_gpu cuda::tests::rs03_a_loads_pascal_module "$logs/module.log"
+    test_ignored cuda::tests::rs03_a_loads_pascal_module "$logs/module.log"
     grep -q 'sm_61 cubin compiled:' "$logs/module.log"
     grep -q 'sm_61 cubin cache hit:' "$logs/module.log"
-    grep -q '473 CUDA functions resolved' "$logs/module.log"
+    grep -Eq 'Pascal: full module loaded, [1-9][0-9]* CUDA functions resolved;' "$logs/module.log"
     grep -q 'ordinary CUDA backend rejected sm_61' "$logs/module.log"
     local entry hd bytes
     for entry in 64:16512 128:28800 256:34944; do
@@ -198,7 +206,7 @@ require_module() {
 
 prefill() {
     require_module
-    test_gpu "$prefill_test" "$logs/prefill.log"
+    test_ignored "$prefill_test" "$logs/prefill.log"
     prefill_coverage "$logs/prefill.log" || die 'Expected 168 tiled cases, 12 chunk comparisons and 2 decode comparisons.'
 }
 
@@ -210,10 +218,10 @@ prefill_coverage() {
 
 regressions() {
     require_module
-    test_gpu cuda::tests::rs03_b_executes_pascal_add "$logs/rs03-b.log"
-    test_gpu cuda::tests::rs03_c_executes_pascal_dp4a_gemv "$logs/rs03-c.log"
-    test_gpu cuda::tests::rs03_d_executes_pascal_fma_gemm "$logs/rs03-d.log"
-    test_gpu cuda::pascal_attention_test::rs03_e_checks_fp16_kv_and_decode "$logs/rs03-e.log"
+    test_ignored cuda::tests::rs03_b_executes_pascal_add "$logs/rs03-b.log"
+    test_ignored cuda::tests::rs03_c_executes_pascal_dp4a_gemv "$logs/rs03-c.log"
+    test_ignored cuda::tests::rs03_d_executes_pascal_fma_gemm "$logs/rs03-d.log"
+    test_ignored cuda::pascal_attention_test::rs03_e_checks_fp16_kv_and_decode "$logs/rs03-e.log"
 }
 
 diagnostics() {
@@ -246,7 +254,7 @@ diagnostics() {
 }
 
 case "$stage" in
-    all) build; module; prefill; regressions; diagnostics memcheck initcheck racecheck synccheck ;;
+    all) build; rs02; module; prefill; regressions; diagnostics memcheck initcheck racecheck synccheck ;;
     diagnostics) diagnostics memcheck initcheck racecheck synccheck ;;
     memcheck|initcheck|racecheck|synccheck) diagnostics "$stage" ;;
     *) "$stage" ;;
