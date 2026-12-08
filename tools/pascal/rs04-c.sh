@@ -11,6 +11,7 @@ Stages: all, build, module, prefill, regressions, diagnostics,
         memcheck, initcheck, racecheck, synccheck
 Run build before module, and module before prefill, regressions or diagnostics.
 Settings: RS04_RUN_DIR, RS04_NVRTC, RS03_BASELINE_CUBIN, RS04_SANITIZER
+For the uncommitted RS04-B2 correction only: RS04_LOCAL_MANIFEST (see report)
 USAGE
 }
 
@@ -24,11 +25,20 @@ esac
 cd "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 sha=$(git rev-parse HEAD)
 [[ ${2:-$sha} == "$sha" ]] || die "HEAD is $sha; expected $2."
-git diff --quiet HEAD -- || die 'Tracked files differ from HEAD.'
+if [[ -n ${RS04_LOCAL_MANIFEST:-} ]]; then
+    local_files=(src/cuda/pascal_prefill/hardware.rs tools/pascal/rs04-c.sh)
+    cmp -s <(git diff --name-only HEAD --) <(printf '%s\n' "${local_files[@]}") \
+        || die 'Expected only the two tracked RS04-B2 correction files to differ from HEAD.'
+    cmp -s "$RS04_LOCAL_MANIFEST" <(sha256sum -- "${local_files[@]}") \
+        || die 'RS04-B2 local file hashes differ from the transfer manifest.'
+else
+    git diff --quiet HEAD -- || die 'Tracked files differ from HEAD.'
+fi
 [[ -z $(git ls-files --others --exclude-standard -- src tests tools/pascal .cargo) ]] \
     || die 'Untracked files in source, test, script or Cargo configuration directories.'
 
-run_dir=${RS04_RUN_DIR:-"$HOME/rs04-c-logs/$sha"}
+run_suffix=${RS04_LOCAL_MANIFEST:+-local}
+run_dir=${RS04_RUN_DIR:-"$HOME/rs04-c-logs/$sha$run_suffix"}
 mkdir -p -- "$run_dir"
 run_dir=$(realpath -- "$run_dir")
 exec 9>"$run_dir/run.lock"
@@ -123,8 +133,13 @@ require_build() {
 }
 
 check_one() {
-    grep -qx 'running 1 test' "$1" && grep -q '1 passed; 0 failed; 0 ignored' "$1" \
-        || die "Expected one passing test: $1"
+    one_test_passed "$1" || die "Expected one passing test without SKIP: $1"
+}
+
+one_test_passed() {
+    grep -qx 'running 1 test' "$1" &&
+        grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$1" &&
+        ! grep -Eiq '(^|[^[:alnum:]_])skip(ped|ping)?([^[:alnum:]_]|$)' "$1"
 }
 
 test_gpu() {
@@ -184,10 +199,13 @@ require_module() {
 prefill() {
     require_module
     test_gpu "$prefill_test" "$logs/prefill.log"
-    [[ $(grep -c '^RS04-B: HD=.*worst head relative L2' "$logs/prefill.log") == 168 ]] \
-        || die 'Expected 168 tiled prefill cases.'
-    [[ $(grep -c '^RS04-B: HD=256 .* decode relative L2' "$logs/prefill.log") == 2 ]] \
-        || die 'Expected both HD=256 decode comparisons.'
+    prefill_coverage "$logs/prefill.log" || die 'Expected 168 tiled cases, 12 chunk comparisons and 2 decode comparisons.'
+}
+
+prefill_coverage() {
+    [[ $(grep -c '^RS04-B: HD=.*worst head relative L2' "$1") == 168 &&
+       $(grep -c '^RS04-B2: HD=.* full vs chunked prefill:' "$1") == 12 &&
+       $(grep -c '^RS04-B: HD=256 .* decode relative L2' "$1") == 2 ]]
 }
 
 regressions() {
@@ -215,8 +233,8 @@ diagnostics() {
             "$test_bin" --exact --ignored --nocapture "$prefill_test" \
             |& tee "$logs/$mode.log" || status=$?
         if (( status == 0 )) \
-            && grep -qx 'running 1 test' "$logs/$mode.log" \
-            && grep -q '1 passed; 0 failed; 0 ignored' "$logs/$mode.log" \
+            && one_test_passed "$logs/$mode.log" \
+            && prefill_coverage "$logs/$mode.log" \
             && grep -Eq 'ERROR SUMMARY: 0 errors|RACECHECK SUMMARY: 0 hazards' "$logs/$mode.log"; then
             printf 'PASS %s\n' "$mode" | tee -a "$logs/diagnostics.status"
         else

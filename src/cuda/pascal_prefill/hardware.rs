@@ -159,6 +159,43 @@ fn check_case(
             ensure!(changed[..q_stride] == got[..q_stride], "future {label} changed the first query");
         }
     }
+    if start == 0 && queries == 65 {
+        // Keep the same KV storage across calls. Each chunk has its own Q/gate
+        // rows and absolute position, with deliberately unaligned boundaries.
+        let mut start = 0;
+        let mut worst = 0.0f32;
+        for queries in [17, 16, 32] {
+            let end = start + queries;
+            let rows = start * q_stride..end * q_stride;
+            let chunk_q = stream.clone_htod(&q[rows.clone()])?;
+            let chunk_gate = gate.as_ref()
+                .map(|g| stream.clone_htod(&g[2 * rows.start..2 * rows.end]))
+                .transpose()?;
+            let chunk_step = [start as i32, step[1]];
+            let chunk_ds = stream.clone_htod(&chunk_step[..])?;
+            let unwritten = vec![canary; rows.len()];
+            let mut chunk_out = stream.clone_htod(unwritten.as_slice())?;
+            // SAFETY: all buffers belong to this stream, and the shared KV
+            // allocations contain the initialized linear prefix through end.
+            unsafe {
+                prefill(
+                    stream, functions, Request { start, queries, ..request },
+                    &chunk_q, &dk, &dv, chunk_gate.as_ref(), &mut chunk_out, &chunk_ds, Options::default(),
+                )
+            }?;
+            stream.synchronize()?;
+            let chunked = stream.clone_dtoh(&chunk_out)?;
+            ensure!(chunked.iter().all(|value| value.is_finite()), "non-finite chunked prefill output");
+            for (actual, full) in chunked.chunks_exact(hd).zip(got[rows].chunks_exact(hd)) {
+                let error = rel_l2(actual, full);
+                ensure!(error <= DECODE_REL_L2_TOLERANCE,
+                    "full vs chunked prefill ({start}..{end}): relative L2 {error:.3e}");
+                worst = worst.max(error);
+            }
+            start = end;
+        }
+        eprintln!("RS04-B2: HD={hd} G={} full vs chunked prefill: worst head relative L2 {worst:.3e}", nh / nkv);
+    }
     if hd == 256 && start == 1060 && (nh == nkv || nh == 8 * nkv) {
         // Compare the last query to the same RS03-E decode/merge geometry and its own prefix.
         let dq_last = stream.clone_htod(&q[output_count - q_stride..])?;
