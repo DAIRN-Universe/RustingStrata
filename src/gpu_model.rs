@@ -751,7 +751,18 @@ fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
     &tokens[..keep.min(tokens.len().saturating_sub(1))]
 }
 
+mod pascal;
+
 impl<'a> GpuModel<'a> {
+    /// Open the explicit single-device RS05 Bonsai profile. The ordinary backend is never tried.
+    pub fn load_pascal(m: &'a Model<'a>, device: usize, ctx: usize, chunk: usize, vram_margin: usize) -> anyhow::Result<Self> {
+        pascal::check_bonsai(m, ctx, chunk)?;
+        let gpu = Box::new(crate::cuda::Gpu::new_pascal(device)?);
+        let mut model = Self::load(m, gpu, ctx, chunk, vram_margin, 0)?;
+        model.short = 1;
+        Ok(model)
+    }
+
     /// `chunk`: prefill batch in tokens (0 = no batched prefill). `mtp`: load the MTP draft head (needs `nextn`).
     pub fn load(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize) -> anyhow::Result<GpuModel<'a>> {
         Self::load_part(m, gpu, ctx, chunk, vram_margin, k, 0..m.cfg.n_layer, 1)
@@ -1462,6 +1473,7 @@ impl<'a> GpuModel<'a> {
     pub fn has_ext_draft(&self) -> bool { self.tail().ext_draft.is_some() }
 
     fn verify_gemm(&self, nt: usize) -> bool {
+        if self.gpu.experimental_pascal() { return false; }
         let min = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
         min > 0 && nt >= min && self.rows.is_empty()
     }
@@ -1824,6 +1836,7 @@ impl<'a> GpuModel<'a> {
     /// the logits if asked (else empty: greedy rows copy back only the token). Each forward is graphed by its slots
     /// and attention regimes, so keep the rows in slot order.
     pub fn step_rows(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
+        ensure!(!self.gpu.experimental_pascal(), "experimental Bonsai does not support batched decode");
         let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
         ensure!((1..=step_rows_max()).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
         ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
@@ -2744,6 +2757,11 @@ impl<'a> GpuModel<'a> {
 
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
+        if self.gpu.experimental_pascal() {
+            ensure!(nt == 1 && self.rope_offset == 0 && !self.mrope && !self.windowed(self.cur),
+                "experimental Bonsai CUDA requires single-token decode of a linear text sequence");
+            pascal::check_kv(self, nt)?;
+        }
         let gq = gq_min(self.pos, nt);
         if !self.lora_host {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.

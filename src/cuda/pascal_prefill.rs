@@ -35,54 +35,55 @@ pub(super) fn append_source(source: &mut String) {
     }
 }
 
-// The private launcher is available to the experimental hardware harness. The ordinary
-// Backend path still rejects SM 6.1 until model integration can validate its KV allocations.
-#[cfg(test)]
-mod launch {
+pub(super) mod launch {
     use anyhow::{Context, ensure};
-    use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg, sys};
-    use std::collections::HashMap;
+    use cudarc::driver::LaunchConfig;
+    #[cfg(test)]
+    use {
+        cudarc::driver::{CudaFunction, CudaSlice, CudaStream, PushKernelArg, sys},
+        std::collections::HashMap,
+    };
 
     use super::{THREADS, TILES, Tile};
     use crate::cuda::cfg;
+    use crate::backend::PrefillLengths as Lengths;
 
     #[derive(Clone, Copy)]
-    pub(super) struct Request {
-        pub(super) start: usize,
-        pub(super) queries: usize,
-        pub(super) nh: usize,
-        pub(super) nkv: usize,
-        pub(super) hd: usize,
-        pub(super) scale: f32,
+    pub(in crate::cuda) struct Request {
+        pub(in crate::cuda) start: usize,
+        pub(in crate::cuda) queries: usize,
+        pub(in crate::cuda) nh: usize,
+        pub(in crate::cuda) nkv: usize,
+        pub(in crate::cuda) hd: usize,
+        pub(in crate::cuda) scale: f32,
     }
 
     #[derive(Clone, Copy, Default)]
-    pub(super) struct Options {
-        pub(super) k_mode: u32,
-        pub(super) v_mode: u32,
-        pub(super) qm: u64,
-        pub(super) mw: usize,
-        pub(super) sink: u64,
-        pub(super) win: usize,
+    pub(in crate::cuda) struct Options {
+        pub(in crate::cuda) k_mode: u32,
+        pub(in crate::cuda) v_mode: u32,
+        pub(in crate::cuda) qm: u64,
+        pub(in crate::cuda) mw: usize,
+        pub(in crate::cuda) sink: u64,
+        pub(in crate::cuda) win: usize,
     }
 
-    #[derive(Clone, Copy)]
-    pub(super) struct Lengths {
-        pub(super) q: usize,
-        pub(super) k: usize,
-        pub(super) v: usize,
-        pub(super) gate: Option<usize>,
-        pub(super) out: usize,
-        pub(super) step: usize,
+    pub(in crate::cuda) struct Plan {
+        pub(in crate::cuda) tile: Tile,
+        pub(in crate::cuda) config: LaunchConfig,
+        pub(in crate::cuda) queries: i32,
+        pub(in crate::cuda) nh: i32,
+        pub(in crate::cuda) nkv: i32,
+        pub(in crate::cuda) end: i32,
     }
 
-    struct Plan {
-        tile: Tile,
-        config: LaunchConfig,
-        queries: i32,
-        nh: i32,
-        nkv: i32,
-        end: i32,
+    pub(in crate::cuda) fn check_addresses(q: u64, k: u64, v: u64, gate: u64, out: u64, step: u64) -> anyhow::Result<()> {
+        for (name, addr, align) in [
+            ("Q", q, 8), ("K", k, 4), ("V", v, 4), ("gate", gate, 4), ("output", out, 8), ("step", step, 4),
+        ] {
+            ensure!(addr != 0 && addr.is_multiple_of(align), "Pascal prefill {name} pointer must be non-null and {align}-byte aligned");
+        }
+        Ok(())
     }
 
     fn elements(rows: usize, heads: usize, width: usize, element_bytes: usize) -> anyhow::Result<usize> {
@@ -93,7 +94,7 @@ mod launch {
     }
 
     impl Request {
-        fn plan(self, lengths: Lengths, options: Options) -> anyhow::Result<Option<Plan>> {
+        pub(in crate::cuda) fn plan(self, lengths: Lengths, options: Options) -> anyhow::Result<Option<Plan>> {
             ensure!(options.k_mode == 0 && options.v_mode == 0, "Pascal prefill requires FP16 K and V");
             ensure!(options.qm == 0 && options.mw == 0 && options.sink == 0 && options.win == 0,
                 "Pascal prefill supports dense causal attention without QSA, sinks or windows");
@@ -135,6 +136,7 @@ mod launch {
     /// All buffers and functions must belong to the stream's context. The allocations must be aligned
     /// for pairs of f32 in Q/out and u16 in KV. The step buffer must contain [start, sequence] when
     /// the kernel runs and its contents and KV must stay valid until the stream finishes reading them.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn prefill(
         stream: &CudaStream, functions: &HashMap<String, CudaFunction>, request: Request,
@@ -166,6 +168,22 @@ mod launch {
         Ok(())
     }
 
+    #[cfg(test)]
+    #[test]
+    fn rs05_b_checks_bonsai_prefill_boundary() {
+        let request = Request { start: 255, queries: 1, nh: 8, nkv: 2, hd: 256, scale: 0.0625 };
+        let lengths = Lengths { q: 2048, out: 2048, k: 256 * 512, v: 256 * 512, gate: Some(4096), step: 2 };
+        let plan = request.plan(lengths, Options::default()).unwrap().unwrap();
+        assert_eq!(plan.end, 256);
+        assert_eq!(plan.config.grid_dim, (1, 8, 1));
+        assert!((Request { start: 256, ..request }).plan(lengths, Options::default()).is_err());
+        assert!(check_addresses(8, 4, 4, 4, 8, 4).is_ok());
+        assert!(check_addresses(4, 4, 4, 4, 8, 4).is_err());
+        assert!(check_addresses(8, 2, 4, 4, 8, 4).is_err());
+        assert!(check_addresses(8, 4, 4, 0, 8, 4).is_err());
+    }
+
+    #[cfg(test)]
     #[test]
     fn rs04_b_checks_pascal_launch_contract() {
         let options = Options::default();

@@ -250,3 +250,77 @@ fn decode_256(
     stream.synchronize()?;
     Ok(stream.clone_dtoh(&out)?)
 }
+
+#[test]
+#[ignore = "requires the experimental SM 6.1 CUDA backend"]
+fn rs05_b_bonsai_attention_dispatch() -> anyhow::Result<()> {
+    use crate::backend::{Backend, PrefillLengths};
+
+    let gpu = Gpu::new_pascal(0)?;
+    let g: &dyn Backend = &gpu;
+    let (nh, nkv, hd, ctx, queries) = (8, 2, 256, 256, 3);
+    let (q_stride, kv_stride) = (nh * hd, nkv * hd);
+    let start = ctx - queries;
+    let scale = 0.0625;
+    let q = xs(queries * q_stride);
+    let gate = xs(2 * q.len() + 5).split_off(5);
+    let k = fp16_bits(&xs(ctx * kv_stride + 9)[9..]);
+    let v = fp16_bits(&xs(ctx * kv_stride + 21)[21..]);
+    let dq = g.zeros::<f32>(q.len())?;
+    let dg = g.zeros::<f32>(gate.len())?;
+    let dk = g.zeros::<u16>(k.len())?;
+    let dv = g.zeros::<u16>(v.len())?;
+    let step = g.zeros::<i32>(2)?;
+    let out = g.zeros::<f32>(q.len() + 1)?;
+    g.put(&q, &dq, 0)?;
+    g.put(&gate, &dg, 0)?;
+    g.put(&k, &dk, 0)?;
+    g.put(&v, &dv, 0)?;
+    g.put(&[start as i32, 0], &step, 0)?;
+    g.put(&vec![f32::NAN; q.len() + 1], &out, 0)?;
+
+    let lengths = PrefillLengths { q: q.len(), k: k.len(), v: v.len(), gate: Some(gate.len()), out: q.len(), step: 2 };
+    let prefill = |pos, extents| g.attn_prefill_m_at(dq.addr(), dk.addr(), dv.addr(), dg.addr(), out.addr(), step.addr(),
+        queries, nh, nkv, hd, scale, 0, 0, 0, 0, pos, Some(extents));
+    ensure!(prefill(start + 1, lengths).is_err(), "prefill accepted a context overrun");
+    ensure!(prefill(start, PrefillLengths { k: lengths.k - 1, ..lengths }).is_err(),
+        "prefill accepted a short KV buffer");
+    prefill(start, lengths)?;
+    let got = g.get::<f32>(&out, 0, q.len() + 1)?;
+    ensure!(got[q.len()].is_nan() && g.get::<i32>(&step, 0, 2)? == [start as i32, 0],
+        "prefill modified the canary or step");
+    let mut last = Vec::new();
+    for (t, row) in q.chunks_exact(q_stride).enumerate() {
+        let end = (start + t + 1) * kv_stride;
+        last = decode_f64(row, &k[..end], &v[..end], nkv, hd, scale);
+        for (h, head) in last.chunks_exact_mut(hd).enumerate() {
+            for (i, value) in head.iter_mut().enumerate() {
+                let z = gate[2 * (t * q_stride + h * hd) + hd + i];
+                *value *= 1.0 / (1.0 + (-z).exp());
+            }
+        }
+        let actual = &got[t * q_stride..(t + 1) * q_stride];
+        let err = rel_l2(actual, &last);
+        ensure!(err <= DECODE_REL_L2_TOLERANCE, "Pascal prefill row {t}: relative L2 {err:e}");
+    }
+    g.put(&[(ctx - 1) as i32, 0], &step, 0)?;
+    g.put(&vec![f32::NAN; q.len() + 1], &out, 0)?;
+    let part_len = nh * ATT_SPLITS * (hd + 2);
+    let part = g.zeros::<f32>(part_len)?;
+    g.put(&vec![f32::NAN; part_len], &part, 0)?;
+    // Request GQA and check the unused second half of the partials stays untouched under the Pascal policy.
+    g.attn_decode_q(dq.addr() + (4 * (q.len() - q_stride)) as u64, dk.addr(), dv.addr(),
+        dg.addr() + (8 * (q.len() - q_stride)) as u64, out.addr(), part.addr(), step.addr(),
+        nh, nkv, hd, scale, 0, 1, 0, 0, 0, 0, 0)?;
+    let got = g.get::<f32>(&out, 0, q_stride + 1)?;
+    ensure!(got[q_stride].is_nan(), "decode output canary overwritten");
+    let partials = g.get::<f32>(&part, 0, part_len)?;
+    let one_head_len = nh * ATT_SPLITS_1 * (hd + 2);
+    ensure!(partials[..one_head_len].iter().all(|v| v.is_finite())
+        && partials[one_head_len..].iter().all(|v| v.is_nan()),
+        "decode did not use the fixed one-head split layout");
+    let err = rel_l2(&got[..q_stride], &last);
+    ensure!(err <= DECODE_REL_L2_TOLERANCE, "Pascal decode: relative L2 {err:e}");
+    eprintln!("RS05-B: gated 8/2/256 prefill and decode at end of 256-row KV, decode relative L2 {err:e}");
+    Ok(())
+}

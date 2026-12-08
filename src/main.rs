@@ -602,7 +602,7 @@ impl Engine {
             cpu_frac: self.cpu_frac, host_share: self.host_share, no_fused: self.no_fused,
         })?;
         // A model without an MTP head takes the head file next to it, unless a draft file is given or `--mtp 0`.
-        if self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
+        if !experimental_pascal() && self.gpu && self.aux_model_path().is_none() && self.mtp != Some(0) && !model_has_mtp(&g, false)
             && g.get("general.architecture").ok().and_then(|v| v.as_str()).is_some_and(|a| !rusting_strata::config::OWN_ARCHS.contains(&a))
             && let Some(p) = find_mtp_head(path, &g) {
             say!("MTP head: {}", p.display());
@@ -769,6 +769,23 @@ impl Engine {
         Ok(())
     }
 
+    fn check_pascal_options(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.gpu && self.backend.as_deref() == Some("cuda") && self.device.len() == 1
+            && self.parallel <= 1 && self.split.is_none() && !self.cpu_fallback,
+            "experimental Bonsai requires --gpu --backend cuda and one device/slot");
+        let (k, v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+        anyhow::ensure!(k == "f16" && v == "f16" && !self.llama_numerics,
+            "experimental Bonsai requires FP16 K/V and default activation numerics");
+        anyhow::ensure!(self.aux_model_path().is_none() && self.mtp.unwrap_or(0) == 0
+            && !self.ngram_config()?.is_enabled() && self.lookup_cache_static.is_none() && self.lookup_cache_dynamic.is_none()
+            && self.prompt_cache.is_none() && self.aux.is_empty() && self.lora.is_empty(),
+            "experimental Bonsai does not support drafts, prompt/lookup caches or adapters");
+        anyhow::ensure!(!self.prefill_cpu && self.cpu_frac.is_none() && self.host_share == 0
+            && !self.no_fused && self.tail_skip == 0 && self.short.is_none(),
+            "experimental Bonsai does not support expert offload or a custom prefill threshold");
+        Ok(())
+    }
+
     fn runner<'a>(&mut self, m: &'a Model<'a>, model: &Path) -> anyhow::Result<Runner<'a>> {
         if let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
@@ -779,6 +796,14 @@ impl Engine {
                 say!("RAM cap: clamping --cache-ram from {} MB to {} MB", self.cache_ram, room >> 20);
                 self.cache_ram = (room >> 20) as usize;
             }
+        }
+        if experimental_pascal() {
+            self.check_pascal_options()?;
+            set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+            let margin = vram_margins(&self.vram_margin, &self.device)?[0] << 20;
+            let g = GpuModel::load_pascal(m, self.device[0], self.ctx, self.chunk.unwrap_or(32), margin)?;
+            say!("experimental Bonsai settings: ctx {}, chunk {}, FP16 KV, one slot and no drafts", self.ctx, self.chunk.unwrap_or(32));
+            return Ok(Runner::Gpu(Box::new(g)));
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
@@ -2076,7 +2101,27 @@ fn start() -> anyhow::Result<()> {
     run(cmd)
 }
 
+fn experimental_pascal() -> bool {
+    std::env::var("STRATA_EXPERIMENTAL_PASCAL").as_deref() == Ok("1")
+}
+
+fn check_pascal_arch(g: &Gguf) -> anyhow::Result<()> {
+    anyhow::ensure!(!experimental_pascal() || g.get("general.architecture")?.as_str() == Some("qwen35"),
+        "experimental Pascal is limited to RS05-A Bonsai qwen35");
+    Ok(())
+}
+
 fn run(cmd: Cmd) -> anyhow::Result<()> {
+    if experimental_pascal() {
+        match &cmd {
+            Cmd::Generate { engine, image, .. } => {
+                anyhow::ensure!(image.is_empty(), "experimental Bonsai requires a text prompt");
+                engine.check_pascal_options()?;
+            }
+            Cmd::Score { engine, .. } => engine.check_pascal_options()?,
+            _ => anyhow::bail!("experimental Bonsai CUDA is available only for generate and score"),
+        }
+    }
     // The CPU kernels are chosen at compile time. A build without AVX2 (RUSTFLAGS in the environment replaces
     // .cargo/config.toml's target-cpu=native) runs MoE experts that miss the VRAM cache about 10x slower (#44).
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -2118,6 +2163,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let (prompt, cont) = (ids("prompt")?, ids("continuation")?);
             anyhow::ensure!(!prompt.is_empty() && !cont.is_empty(), "empty prompt or continuation");
             let g = engine.open_model(&model)?;
+            check_pascal_arch(&g)?;
             // Kolibri and Inkling 2 have their own forwards: the continuation goes in a token at a time.
             macro_rules! score_tokenwise { ($chat:path, $model:path) => {{
                 use $chat as chat; use $model as Fwd;
@@ -2166,6 +2212,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             engine.ds_env()?;
             let g = engine.open_model(&model)?;
+            check_pascal_arch(&g)?;
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 let prompt = if prompt == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s } else { prompt };

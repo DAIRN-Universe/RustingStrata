@@ -616,6 +616,14 @@ impl GpuModel<'_> {
     fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
         let tl0 = std::time::Instant::now();
+        let pascal = self.gpu.experimental_pascal();
+        if pascal {
+            anyhow::ensure!(input.is_none() && rows.is_none() && out.is_none() && self.pf_mrope.is_none()
+                && self.rope_offset == 0 && !self.windowed(self.cur)
+                && self.pf.as_ref().is_some_and(|p| toks.len() <= p.chunk),
+                "experimental Bonsai CUDA requires one linear text sequence");
+            super::pascal::check_kv(self, toks.len())?;
+        }
         self.dflash_commit_ctx()?;
         if let Some((_, first)) = &self.pf_mrope {
             if self.pf_mrope_buf.is_none() { self.pf_mrope_buf = Some(self.gpu.zeros::<i32>(8 * self.pf.as_ref().unwrap().chunk)?); }
@@ -930,6 +938,23 @@ impl GpuModel<'_> {
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
+                    let lengths = if pascal {
+                        let slab_floats = pf.slab.len() / std::mem::size_of::<f32>();
+                        anyhow::ensure!(l.a < l.b && l.b < l.c && l.c < l.d && l.d < l.e && l.e <= slab_floats,
+                            "Pascal attention scratch regions exceed the slab");
+                        anyhow::ensure!(t * nh * qs <= l.b - l.a && t * nh * hd <= l.c - l.b
+                            && 3 * n * kv <= l.d - l.c && t * nh * hd <= l.e - l.d
+                            && self.step_buf.len() >= 2 * std::mem::size_of::<i32>(),
+                            "Pascal attention scratch regions are too small");
+                        Some(crate::backend::PrefillLengths {
+                            q: l.c - l.b,
+                            out: l.e - l.d,
+                            gate: Some(l.b - l.a),
+                            k: kc[self.cur].len() / std::mem::size_of::<u16>(),
+                            v: vc[self.cur].len() / std::mem::size_of::<u16>(),
+                            step: self.step_buf.len() / std::mem::size_of::<i32>(),
+                        })
+                    } else { None };
                     g.gemm_dense(q, t, hm, ne, at(l.a), nh * qs, 0)?;
                     g.rms_norm(at(l.a), qs, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
                     if use_rope { self.rope_chunk(at(l.b), hd, t, nh, rope)?; }
@@ -992,7 +1017,7 @@ impl GpuModel<'_> {
                         g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
                                               1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
                     } else if rows.is_none() {
-                        g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos)?;
+                        g.attn_prefill_m_at(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win, self.pos, lengths)?;
                     } else {
                         g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
                     }
