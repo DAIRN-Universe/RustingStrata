@@ -1,0 +1,209 @@
+//! The SM 6.1 tiled attention geometry shared by source generation, registration and launch.
+use std::fmt::Write;
+
+pub(super) const THREADS: u32 = 256;
+const BK: usize = 32;
+
+#[derive(Clone, Copy)]
+pub(super) struct Tile {
+    pub(super) hd: usize,
+    bq: usize,
+}
+
+pub(super) const TILES: [Tile; 3] = [
+    Tile { hd: 64, bq: 32 },
+    Tile { hd: 128, bq: 32 },
+    Tile { hd: 256, bq: 16 },
+];
+
+impl Tile {
+    pub(super) fn name(self) -> String {
+        format!("attn_prefill_pascal_{}", self.hd)
+    }
+
+    pub(super) const fn shared(self) -> u32 {
+        (4 * (self.bq * self.hd + self.bq * BK + BK * (self.hd / 2 + 1))) as u32
+    }
+}
+
+pub(super) fn append_source(source: &mut String) {
+    writeln!(source, "#define PASCAL_PREFILL_THREADS {THREADS}").unwrap();
+    writeln!(source, "#define PASCAL_PREFILL_BK {BK}").unwrap();
+    source.push_str(include_str!("pascal_prefill.cu"));
+    for tile in TILES {
+        writeln!(source, "DEF_PASCAL_PREFILL({}, {})", tile.hd, tile.bq).unwrap();
+    }
+}
+
+// The private launcher is available to the experimental hardware harness. The ordinary
+// Backend path still rejects SM 6.1 until model integration can validate its KV allocations.
+#[cfg(test)]
+mod launch {
+    use anyhow::{Context, ensure};
+    use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg, sys};
+    use std::collections::HashMap;
+
+    use super::{THREADS, TILES, Tile};
+    use crate::cuda::cfg;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Request {
+        pub(super) start: usize,
+        pub(super) queries: usize,
+        pub(super) nh: usize,
+        pub(super) nkv: usize,
+        pub(super) hd: usize,
+        pub(super) scale: f32,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct Options {
+        pub(super) k_mode: u32,
+        pub(super) v_mode: u32,
+        pub(super) qm: u64,
+        pub(super) mw: usize,
+        pub(super) sink: u64,
+        pub(super) win: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Lengths {
+        pub(super) q: usize,
+        pub(super) k: usize,
+        pub(super) v: usize,
+        pub(super) gate: Option<usize>,
+        pub(super) out: usize,
+        pub(super) step: usize,
+    }
+
+    struct Plan {
+        tile: Tile,
+        config: LaunchConfig,
+        queries: i32,
+        nh: i32,
+        nkv: i32,
+        end: i32,
+    }
+
+    fn elements(rows: usize, heads: usize, width: usize, element_bytes: usize) -> anyhow::Result<usize> {
+        let count = rows.checked_mul(heads).and_then(|n| n.checked_mul(width))
+            .context("Pascal prefill element count overflow")?;
+        ensure!(count <= isize::MAX as usize / element_bytes, "Pascal prefill byte count overflow");
+        Ok(count)
+    }
+
+    impl Request {
+        fn plan(self, lengths: Lengths, options: Options) -> anyhow::Result<Option<Plan>> {
+            ensure!(options.k_mode == 0 && options.v_mode == 0, "Pascal prefill requires FP16 K and V");
+            ensure!(options.qm == 0 && options.mw == 0 && options.sink == 0 && options.win == 0,
+                "Pascal prefill supports dense causal attention without QSA, sinks or windows");
+            let tile = TILES.into_iter().find(|tile| tile.hd == self.hd)
+                .with_context(|| format!("unsupported Pascal prefill head dimension {}", self.hd))?;
+            ensure!(self.nh > 0 && self.nkv > 0 && self.nh % self.nkv == 0,
+                "invalid Pascal prefill head counts {}/{}", self.nh, self.nkv);
+            ensure!(self.nh <= 65_535, "Pascal prefill exceeds the CUDA grid.y limit");
+            ensure!(self.scale.is_finite(), "Pascal prefill scale must be finite");
+            if self.queries == 0 {
+                return Ok(None);
+            }
+            let end = self.start.checked_add(self.queries).context("Pascal prefill position overflow")?;
+            let end_arg = i32::try_from(end).context("Pascal prefill position exceeds the kernel ABI")?;
+            let q_len = elements(self.queries, self.nh, self.hd, 4)?;
+            let kv_len = elements(end, self.nkv, self.hd, 2)?;
+            ensure!(lengths.q >= q_len && lengths.out >= q_len, "Pascal prefill Q/output buffer too small");
+            ensure!(lengths.k >= kv_len && lengths.v >= kv_len, "Pascal prefill KV allocation too small");
+            ensure!(lengths.step >= 2, "Pascal prefill requires a two-int step buffer");
+            if let Some(len) = lengths.gate {
+                let gate_len = elements(self.queries, self.nh, 2 * self.hd, 4)?;
+                ensure!(len >= gate_len, "Pascal prefill gate buffer too small");
+            }
+            let blocks_x = self.queries.div_ceil(tile.bq) as u32;
+            Ok(Some(Plan {
+                tile,
+                config: cfg((blocks_x, self.nh as u32), THREADS, tile.shared()),
+                queries: self.queries as i32,
+                nh: self.nh as i32,
+                nkv: self.nkv as i32,
+                end: end_arg,
+            }))
+        }
+    }
+
+    /// The caller supplies the same-stream step and the initialized linear KV prefix through start + queries.
+    ///
+    /// # Safety
+    /// All buffers and functions must belong to the stream's context. The allocations must be aligned
+    /// for pairs of f32 in Q/out and u16 in KV. The step buffer must contain [start, sequence] when
+    /// the kernel runs and its contents and KV must stay valid until the stream finishes reading them.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn prefill(
+        stream: &CudaStream, functions: &HashMap<String, CudaFunction>, request: Request,
+        q: &CudaSlice<f32>, k: &CudaSlice<u16>, v: &CudaSlice<u16>, gate: Option<&CudaSlice<f32>>,
+        out: &mut CudaSlice<f32>, step: &CudaSlice<i32>, options: Options,
+    ) -> anyhow::Result<()> {
+        let lengths = Lengths {
+            q: q.len(), k: k.len(), v: v.len(), gate: gate.map(|buffer| buffer.len()),
+            out: out.len(), step: step.len(),
+        };
+        let Some(plan) = request.plan(lengths, options)? else { return Ok(()); };
+        ensure!(stream.capture_status()? == sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE,
+            "Pascal prefill CUDA graph capture is unsupported");
+        let name = plan.tile.name();
+        let fun = functions.get(&name).with_context(|| format!("experimental Pascal kernel {name} unavailable"))?;
+        let null = 0u64;
+        let mut launch = stream.launch_builder(fun);
+        launch.arg(q).arg(k).arg(v);
+        if let Some(gate) = gate {
+            launch.arg(gate);
+        } else {
+            launch.arg(&null);
+        }
+        launch.arg(out).arg(step).arg(&plan.queries).arg(&plan.nh).arg(&plan.nkv)
+            .arg(&request.scale).arg(&plan.end);
+        // SAFETY: the caller supplies valid buffers with the documented layouts, and plan
+        // checks their sizes, launch geometry and the kernel ABI's integer ranges.
+        unsafe { launch.launch(plan.config) }.with_context(|| format!("launch {name}"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs04_b_checks_pascal_launch_contract() {
+        let options = Options::default();
+        let request = Request { start: 31, queries: 33, nh: 4, nkv: 2, hd: 256, scale: 0.0625 };
+        let lengths = Lengths { q: 33 * 4 * 256, out: 33 * 4 * 256, k: 64 * 2 * 256,
+            v: 64 * 2 * 256, gate: Some(33 * 4 * 512), step: 2 };
+        let plan = request.plan(lengths, options).unwrap().unwrap();
+        assert_eq!(plan.config.grid_dim, (3, 4, 1));
+        assert_eq!(plan.config.block_dim, (256, 1, 1));
+        assert_eq!(plan.config.shared_mem_bytes, 34_944);
+        assert_eq!(plan.end, 64);
+        for invalid in [
+            Request { nh: 3, ..request }, Request { nkv: 0, ..request },
+            Request { nh: 65_536, ..request }, Request { hd: 512, ..request },
+            Request { start: usize::MAX, ..request }, Request { start: i32::MAX as usize, ..request },
+            Request { scale: f32::NAN, ..request },
+        ] {
+            assert!(invalid.plan(lengths, options).is_err());
+        }
+        for short in [
+            Lengths { q: lengths.q - 1, ..lengths }, Lengths { k: lengths.k - 1, ..lengths },
+            Lengths { v: lengths.v - 1, ..lengths }, Lengths { out: lengths.out - 1, ..lengths },
+            Lengths { gate: Some(lengths.gate.unwrap() - 1), ..lengths }, Lengths { step: 1, ..lengths },
+        ] {
+            assert!(request.plan(short, options).is_err());
+        }
+        for unsupported in [
+            Options { k_mode: 1, ..options }, Options { v_mode: 1, ..options },
+            Options { qm: 1, ..options }, Options { mw: 1, ..options },
+            Options { sink: 1, ..options }, Options { win: 16, ..options },
+        ] {
+            assert!(request.plan(lengths, unsupported).is_err());
+        }
+        assert!((Request { queries: 0, ..request }).plan(lengths, options).unwrap().is_none());
+        assert!(elements(usize::MAX, 2, 256, 4).is_err());
+        assert!(elements(isize::MAX as usize, 1, 1, 4).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hardware;

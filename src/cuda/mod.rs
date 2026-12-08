@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 mod host_share;
 mod nvrtc;
+mod pascal_prefill;
 
 #[cfg(test)]
 #[path = "../../tests/common/attention_reference.rs"]
@@ -497,6 +498,7 @@ struct KernelPolicy {
     int8_mma: bool,
     dp4a_prefill: bool,
     attention_f16x2: bool,
+    pascal_prefill: bool,
 }
 
 impl KernelPolicy {
@@ -510,7 +512,7 @@ impl KernelPolicy {
             _ => GemmMath::TensorCore,
         };
         Some(Self { gemm, int8_mma: int8_gemm_arch(cc),
-            dp4a_prefill: tu_fma && !no_dp4a_prefill, attention_f16x2: tu_fma })
+            dp4a_prefill: tu_fma && !no_dp4a_prefill, attention_f16x2: tu_fma, pascal_prefill: cc == (6, 1) })
     }
 
     fn device_source(self, k_mode: u32, v_mode: u32) -> String {
@@ -520,10 +522,19 @@ impl KernelPolicy {
         if self.dp4a_prefill { flags.push_str("#define DP4A_PREFILL 1\n"); }
         if self.attention_f16x2 { flags.push_str("#define ATTN_F16X2 1\n"); }
         flags.push_str(&src);
+        if self.pascal_prefill {
+            pascal_prefill::append_source(&mut flags);
+        }
         flags
     }
 
-    fn kernel_names(self) -> Vec<String> { kernel_names_with(self.int8_mma, self.dp4a_prefill) }
+    fn kernel_names(self) -> Vec<String> {
+        let mut names = kernel_names_with(self.int8_mma, self.dp4a_prefill);
+        if self.pascal_prefill {
+            names.extend(pascal_prefill::TILES.map(pascal_prefill::Tile::name));
+        }
+        names
+    }
 }
 
 /// Whether the device has int8 tensor cores, i.e. whether the `gemmi_*`/`gemmis_*` prefill GEMM exists in its cubin
@@ -848,12 +859,27 @@ fn load_pascal_module(device: usize) -> anyhow::Result<(Arc<CudaContext>, HashMa
     let (image, cache_hit) = ptx(&src, "sm_61", cc)?;
     let module = ctx.load_module(image).context("load full sm_61 cubin")?;
     let fns = load_functions(&module, policy, cc, baseline as usize)?;
-    anyhow::ensure!(fns.len() == 470, "expected 470 sm_61 functions, resolved {}", fns.len());
+    anyhow::ensure!(fns.len() == 473, "expected 473 sm_61 functions, resolved {}", fns.len());
+    for tile in pascal_prefill::TILES {
+        use sys::CUfunction_attribute as Attr;
+        let name = tile.name();
+        let fun = fns.get(&name).with_context(|| format!("missing {name}"))?;
+        let stat = fun.shared_size_bytes()?;
+        let dynamic = tile.shared() as i32;
+        let max_dynamic = fun.get_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)?;
+        let max_threads = fun.get_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?;
+        let registers = fun.get_attribute(Attr::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
+        let local = fun.get_attribute(Attr::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+        anyhow::ensure!(stat == 0 && stat + dynamic <= baseline && dynamic <= max_dynamic
+            && max_threads >= pascal_prefill::THREADS as i32,
+            "{name}: {stat} B static + {dynamic} B dynamic (max {max_dynamic}), {max_threads} max threads");
+        crate::say!("RS04-B: {name}: {stat} B static + {dynamic} B dynamic, max {max_dynamic} B dynamic, {max_threads} max threads, {registers} registers, {local} B local/thread");
+    }
     let attn = fns.get("attn_prefill_256").context("missing attn_prefill_256")?;
     let stat = attn.shared_size_bytes()? as usize;
     let budget = baseline as usize - stat;
     let need = attn_prefill_smem(256);
-    crate::say!("RS03-A: full module loaded, 470 CUDA functions resolved; attn_prefill_256 needs {need} B dynamic, budget {budget} B after {stat} B static");
+    crate::say!("Pascal: full module loaded, {} CUDA functions resolved; legacy attn_prefill_256 needs {need} B dynamic, budget {budget} B after {stat} B static", fns.len());
     Ok((ctx, fns, cache_hit))
 }
 
@@ -2772,7 +2798,7 @@ mod tests {
         use super::{GemmMath::*, KernelPolicy};
         let policy = |cc, name, fma, keep, no_dp4a| KernelPolicy::for_device(cc, name, fma, keep, no_dp4a).unwrap();
         let pascal = policy((6, 1), "GTX 1050", false, false, false);
-        assert_eq!(pascal, KernelPolicy { gemm: Fp32Fma, int8_mma: false, dp4a_prefill: false, attention_f16x2: false });
+        assert_eq!(pascal, KernelPolicy { gemm: Fp32Fma, int8_mma: false, dp4a_prefill: false, attention_f16x2: false, pascal_prefill: true });
         assert_eq!(policy((6, 1), "GTX 1050", true, true, true), pascal);
         assert!(KernelPolicy::for_device((6, 0), "P100", false, false, false).is_none());
         let src = pascal.device_source(0, 0);
@@ -2780,18 +2806,44 @@ mod tests {
             assert!(src.lines().any(|l| l.trim() == format!("#define {flag}")));
         }
         assert!(!src.contains("#define DP4A_PREFILL 1") && !src.contains("#define ATTN_F16X2 1"));
-        assert_eq!(pascal.kernel_names(), super::kernel_names_with(false, false));
+        assert_eq!(policy((7, 0), "V100", false, false, false).kernel_names(), super::kernel_names_with(false, false));
         assert!(super::arch_support_error((6, 1), (11, 8)).unwrap().contains("sm_61"));
         assert!(super::arch_support_error((6, 1), (13, 0)).unwrap().contains("sm_61"));
         assert!(super::arch_support_error((6, 1), (12, 9)).is_none());
         assert_eq!(policy((7, 0), "V100", false, false, false).gemm, VoltaMma884);
-        assert_eq!(policy((7, 0), "V100", true, false, false), pascal);
+        assert_eq!(policy((7, 0), "V100", true, false, false), KernelPolicy { pascal_prefill: false, ..pascal });
         assert_eq!(policy((7, 5), "T4", false, false, false).gemm, TensorCore);
         let tu = policy((7, 5), "GTX 1650", false, false, true);
         assert!(tu.attention_f16x2 && !tu.dp4a_prefill && tu.gemm == Fp32Fma);
         assert!(policy((7, 5), "GTX 1650", false, false, false).dp4a_prefill);
         assert_eq!(policy((8, 6), "RTX", true, false, false),
-            KernelPolicy { gemm: TensorCore, int8_mma: true, dp4a_prefill: false, attention_f16x2: false });
+            KernelPolicy { gemm: TensorCore, int8_mma: true, dp4a_prefill: false, attention_f16x2: false, pascal_prefill: false });
+    }
+
+    #[test]
+    fn rs04_b_checks_pascal_source_and_resources() {
+        use super::{KernelPolicy, pascal_prefill::TILES};
+        let policy = |cc| KernelPolicy::for_device(cc, "", false, false, false).unwrap();
+        let pascal = policy((6, 1));
+        let src = pascal.device_source(0, 0);
+        let names = pascal.kernel_names();
+        let ordinary = super::kernel_names_with(false, false);
+        assert_eq!(names.len(), 473);
+        assert_eq!(&names[..ordinary.len()], ordinary.as_slice());
+        for (tile, invocation, shared) in [
+            (TILES[0], "DEF_PASCAL_PREFILL(64, 32)", 16_512),
+            (TILES[1], "DEF_PASCAL_PREFILL(128, 32)", 28_800),
+            (TILES[2], "DEF_PASCAL_PREFILL(256, 16)", 34_944),
+        ] {
+            assert_eq!(tile.shared(), shared);
+            let expected = tile.name();
+            assert_eq!(names.iter().filter(|name| name.as_str() == expected.as_str()).count(), 1);
+            assert!(src.lines().any(|line| line == invocation));
+        }
+        for cc in [(7, 0), (7, 5), (8, 0)] {
+            assert!(!policy(cc).device_source(0, 0).contains("PASCAL_PREFILL_THREADS"));
+            assert!(!policy(cc).kernel_names().iter().any(|name| name.starts_with("attn_prefill_pascal_")));
+        }
     }
 
     #[test]
