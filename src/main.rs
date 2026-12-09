@@ -792,6 +792,8 @@ impl Engine {
         anyhow::ensure!(self.gpu && self.backend.as_deref() == Some("cuda") && self.device.len() == 1
             && self.parallel <= 1 && self.split.is_none() && !self.cpu_fallback,
             "experimental Bonsai requires --gpu --backend cuda and one device/slot");
+        anyhow::ensure!(!matches!(self.chunk, Some(ChunkArg::Dynamic)),
+            "experimental Bonsai requires a fixed --chunk, not dynamic");
         let (k, v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
         anyhow::ensure!(k == "f16" && v == "f16" && !self.llama_numerics,
             "experimental Bonsai requires FP16 K/V and default activation numerics");
@@ -820,8 +822,13 @@ impl Engine {
             self.check_pascal_options()?;
             set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
             let margin = vram_margins(&self.vram_margin, &self.device)?[0] << 20;
-            let g = GpuModel::load_pascal(m, self.device[0], self.ctx, self.chunk.unwrap_or(32), margin)?;
-            say!("experimental Bonsai settings: ctx {}, chunk {}, FP16 KV, one slot and no drafts", self.ctx, self.chunk.unwrap_or(32));
+            let chunk = match self.chunk {
+                None => 32,
+                Some(ChunkArg::Fixed(n)) => n,
+                Some(ChunkArg::Dynamic) => anyhow::bail!("experimental Bonsai requires a fixed --chunk, not dynamic"),
+            };
+            let g = GpuModel::load_pascal(m, self.device[0], self.ctx, chunk, margin)?;
+            say!("experimental Bonsai settings: ctx {}, chunk {chunk}, FP16 KV, one slot and no drafts", self.ctx);
             return Ok(Runner::Gpu(Box::new(g)));
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
@@ -2199,17 +2206,21 @@ fn check_pascal_arch(g: &Gguf) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run(cmd: Cmd) -> anyhow::Result<()> {
-    if experimental_pascal() {
-        match &cmd {
-            Cmd::Generate { engine, image, .. } => {
-                anyhow::ensure!(image.is_empty(), "experimental Bonsai requires a text prompt");
-                engine.check_pascal_options()?;
-            }
-            Cmd::Score { engine, .. } => engine.check_pascal_options()?,
-            _ => anyhow::bail!("experimental Bonsai CUDA is available only for generate and score"),
+/// The experimental Bonsai profile's command gate: text-only `generate` and `score` with the profile's options.
+fn check_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
+    match cmd {
+        Cmd::Generate { engine, image, video, .. } => {
+            anyhow::ensure!(image.is_empty() && video.is_none(), "experimental Bonsai requires a text prompt");
+            engine.check_pascal_options()?;
         }
+        Cmd::Score { engine, .. } => engine.check_pascal_options()?,
+        _ => anyhow::bail!("experimental Bonsai CUDA is available only for generate and score"),
     }
+    Ok(())
+}
+
+fn run(cmd: Cmd) -> anyhow::Result<()> {
+    if experimental_pascal() { check_pascal_cmd(&cmd)?; }
     // The CPU kernels are chosen at compile time. A build without AVX2 (RUSTFLAGS in the environment replaces
     // .cargo/config.toml's target-cpu=native) runs MoE experts that miss the VRAM cache about 10x slower (#44).
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -6402,6 +6413,28 @@ mod flag_tests {
     }
     #[cfg(target_os = "linux")]
     use super::cpu_topology_groups;
+
+    fn pascal_gate(args: &[&str]) -> anyhow::Result<()> {
+        use clap::Parser;
+        let base = ["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "p", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0"];
+        let cli = super::Cli::try_parse_from(base.iter().chain(args)).unwrap();
+        super::check_pascal_cmd(&cli.cmd.unwrap())
+    }
+
+    #[test]
+    fn rs05_u2_pascal_gate_rejects_dynamic_chunk() {
+        pascal_gate(&["--chunk", "32"]).unwrap();
+        let e = pascal_gate(&["--chunk", "dynamic"]).unwrap_err().to_string();
+        assert!(e.contains("fixed --chunk"), "{e}");
+    }
+
+    #[test]
+    fn rs05_u2_pascal_gate_rejects_video() {
+        let e = pascal_gate(&["--chunk", "32", "--video", "clip.mp4"]).unwrap_err().to_string();
+        assert!(e.contains("requires a text prompt"), "{e}");
+        let e = pascal_gate(&["--chunk", "32", "--image", "a.png"]).unwrap_err().to_string();
+        assert!(e.contains("requires a text prompt"), "{e}");
+    }
 
     #[test]
     fn serve_takes_an_mcp_file() {
