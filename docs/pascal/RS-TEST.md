@@ -24,7 +24,7 @@
 
 ## 2. Четыре уровня
 
-Команды: [`tools/pascal-test.sh`](../tools/pascal-test.sh) `fast|targeted|hardware|acceptance`. Время каждого шага пишется в `rs-test-times.log`.
+Команды: [`tools/pascal-test.sh`](../../tools/pascal-test.sh) `fast|targeted|hardware|acceptance`. Время каждого шага пишется в `rs-test-times.log`.
 
 | Уровень | Что входит | Когда | Ожидание* |
 |---|---|---|---|
@@ -44,7 +44,7 @@
 - Bonsai загружается один раз за уровень Hardware. Sanitizer-прогоны Bonsai только на Acceptance и только для изменений CUDA-ядер или общих путей.
 - Racecheck RS04 (254 с) обязателен только при изменении shared-memory/синхронизации в ядрах.
 - CPU-проверка не заменяет аппаратную. SKIP/UNAVAILABLE не PASS. Пороги не ослаблены.
-- Эталон: Bonsai 2B Q2_0 (`docs/pascal/RS05-FINAL.md` §4).
+- Эталон: Bonsai 2B Q2_0 (`RS05-FINAL.md` §4).
 
 ## 4. Ограничения и следующий шаг
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pascal validation levels (see docs/RS-TEST.md). Usage: tools/pascal-test.sh fast|targeted|hardware|acceptance
+# Pascal validation levels (see docs/pascal/RS-TEST.md). Usage: tools/pascal-test.sh fast|targeted|hardware|acceptance
 # Each step is one exact test (exactly one test must run) and its wall time is appended to $RS_TEST_LOG.
 # Hardware/acceptance levels need the Lenovo environment (RS05_B_GGUF, STRATA_NVRTC, STRATA_EXPERIMENTAL_PASCAL=1).
 set -euo pipefail
@@ -34,7 +34,7 @@ fast() {  # no GPU; seconds after the first build
   bin flag_tests::rs05_u2_pascal_gate_rejects_dynamic_chunk
   bin flag_tests::rs05_u2_pascal_gate_rejects_video
 }
-targeted_hw() { # GPU, small kernels: run the ones touching the changed area (see docs/RS-TEST.md)
+targeted_hw() { # GPU, small kernels: run the ones touching the changed area (see docs/pascal/RS-TEST.md)
   need_hw
   lib cuda::tests::rs03_b_executes_pascal_add
   lib cuda::tests::rs03_c_executes_pascal_dp4a_gemv
