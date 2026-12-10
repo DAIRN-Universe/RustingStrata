@@ -2236,8 +2236,26 @@ fn check_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reject Pascal-only experimental CLI flags unless `STRATA_EXPERIMENTAL_PASCAL=1` is active.
+fn check_non_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
+    let engine = match cmd {
+        Cmd::Generate { engine, .. }
+        | Cmd::Score { engine, .. }
+        | Cmd::Chat { engine, .. }
+        | Cmd::Serve { engine, .. }
+        | Cmd::Bench { engine, .. }
+        | Cmd::Perplexity { engine, .. } => Some(engine),
+        _ => None,
+    };
+    if let Some(engine) = engine {
+        anyhow::ensure!(engine.pascal_resident_layers.is_none(),
+            "--pascal-resident-layers requires STRATA_EXPERIMENTAL_PASCAL=1");
+    }
+    Ok(())
+}
+
 fn run(cmd: Cmd) -> anyhow::Result<()> {
-    if experimental_pascal() { check_pascal_cmd(&cmd)?; }
+    if experimental_pascal() { check_pascal_cmd(&cmd)?; } else { check_non_pascal_cmd(&cmd)?; }
     // The CPU kernels are chosen at compile time. A build without AVX2 (RUSTFLAGS in the environment replaces
     // .cargo/config.toml's target-cpu=native) runs MoE experts that miss the VRAM cache about 10x slower (#44).
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -6514,10 +6532,30 @@ mod flag_tests {
         for args in [
             vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0", "--pascal-resident-layers", "18"],
             vec!["rustingstrata", "chat", "--model", "m.gguf", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0", "--pascal-resident-layers", "12"],
+            vec!["rustingstrata", "serve", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0", "--pascal-resident-layers", "18"],
         ] {
             let cmd = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
             super::check_pascal_cmd(&cmd).unwrap();
         }
+    }
+
+    #[test]
+    fn rs07_a_rejects_streaming_flag_without_opt_in() {
+        use clap::Parser;
+        for args in [
+            vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "chat", "--model", "m.gguf", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "serve", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "score", "--model", "m.gguf", "--input", "in.txt", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "bench", "--model", "m.gguf", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "perplexity", "--model", "m.gguf", "--file", "in.txt", "--pascal-resident-layers", "18"],
+        ] {
+            let cmd = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
+            let e = super::check_non_pascal_cmd(&cmd).unwrap_err().to_string();
+            assert!(e.contains("STRATA_EXPERIMENTAL_PASCAL=1"), "{e}");
+        }
+        let ok = super::Cli::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd.unwrap();
+        super::check_non_pascal_cmd(&ok).unwrap();
     }
 
     #[test]

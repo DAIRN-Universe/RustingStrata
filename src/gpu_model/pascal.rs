@@ -552,43 +552,167 @@ mod tests {
     }
 
     #[test]
+    fn rs07_a_pack_dense_stream_layout_alignment_and_bounds() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs07_a_pack_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("bonsai-pack.gguf");
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts::default())?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+
+        assert!(super::super::pack_dense_stream_layers(&model, 24).is_err());
+        for (resident, expected_layers, expected_pass_bytes) in [(18usize, 6usize, 97_099_776usize), (12, 12, 196_328_448)] {
+            let packed = super::super::pack_dense_stream_layers(&model, resident)?;
+            assert_eq!(packed.resident_layers, resident);
+            assert_eq!(packed.layers.len(), expected_layers);
+            assert_eq!(packed.max_bytes, 16_892_928);
+            assert_eq!(packed.layers.iter().map(Vec::len).sum::<usize>(), expected_pass_bytes);
+            for (idx, layer_bytes) in packed.layers.iter().enumerate() {
+                let il = resident + idx;
+                let want_len = if il % 4 == 3 { 14_764_032 } else { 16_892_928 };
+                assert_eq!(layer_bytes.len(), want_len, "layer {il} packed size");
+                assert!(layer_bytes.len() <= packed.max_bytes);
+                let mut prev_end = 0usize;
+                for s in packed.specs.iter().filter(|s| s.il == il) {
+                    assert_eq!(s.off % super::super::STREAM_ALIGN, 0, "blk.{il}.{} unaligned", s.name);
+                    assert!(s.off >= prev_end, "blk.{il}.{} overlaps prior tensor", s.name);
+                    let end = s.off.checked_add(s.len).expect("spec end overflow");
+                    assert!(end <= layer_bytes.len() && end <= packed.max_bytes, "blk.{il}.{} out of bounds", s.name);
+                    prev_end = end;
+                }
+            }
+        }
+
+        // Verify F16 -> F32 packing matches half::f16::to_f32 bit-for-bit and rejects truncated data.
+        let vals = [1.0f32, -2.5, 0.25, 0.0];
+        let raw_f16: Vec<u8> = vals.iter().flat_map(|&v| f16::from_f32(v).to_le_bytes()).collect();
+        let t_f16 = crate::weights::Tensor {
+            data: &raw_f16, ty: crate::quant::GgmlType::F16, rows: 2, cols: 2, scale: 1.0,
+        };
+        let mut out = Vec::new();
+        let (ty, len) = super::super::pack_tensor_bytes(&t_f16, &mut out)?;
+        assert_eq!(ty, crate::quant::GgmlType::F32);
+        assert_eq!(len, 16);
+        let want_f32: Vec<u8> = vals.iter().flat_map(|&v| f16::from_f32(v).to_f32().to_le_bytes()).collect();
+        assert_eq!(out, want_f32);
+        let bad_f16 = crate::weights::Tensor {
+            data: &raw_f16[..6], ty: crate::quant::GgmlType::F16, rows: 2, cols: 2, scale: 1.0,
+        };
+        assert!(super::super::pack_tensor_bytes(&bad_f16, &mut Vec::new()).is_err());
+
+        drop(model);
+        drop(gguf);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires the exact RS05-A GGUF, SM 6.1, and the Lenovo CUDA environment"]
     fn rs07_a_dense_streaming_profiles() -> anyhow::Result<()> {
         let path = std::env::var("RS05_B_GGUF").context("set RS05_B_GGUF to the verified RS05-A model")?;
         let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
         let model = Model::load(&gguf)?;
-        let prompt: Vec<u32> = (33..=97).collect();
-        let decode = [100, 101, 102, 103];
-        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
+        let prompt: Vec<u32> = (33..=97).collect(); // 65 tokens = 32 + 32 + 1 (3 chunks)
+        let turn1: Vec<u32> = (33..=64).collect();  // 32 tokens
+        let mut turn2 = turn1[..24].to_vec();
+        turn2.extend(70..=85);                      // 24 reused + 16 new = 40 tokens
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();
+        let rss_status = || -> String {
+            std::fs::read_to_string("/proc/self/status").ok()
+                .map(|s| s.lines().filter(|l| l.starts_with("VmRSS:") || l.starts_with("VmHWM:")).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default()
+        };
 
-        let mut baseline_logits = Vec::new();
-        for (label, resident) in [("baseline_24", 24usize), ("streaming_a_18_6", 18), ("streaming_b_12_12", 12)] {
+        let mut baseline_used = 0usize;
+        let mut prev_used = usize::MAX;
+        let mut baseline_greedy_tokens = Vec::new();
+        let mut baseline_greedy_logits = Vec::new();
+        let mut baseline_split_logits = Vec::new();
+        let mut baseline_turn1_logits = Vec::new();
+        let mut baseline_turn2_logits = Vec::new();
+
+        // Exact forward passes per profile:
+        // prefill 65 (3) + greedy decode 16 (16) + replay (1) + reset split prefill 17 + 48 (1 + 2)
+        // + cached turn1 keep=24 (1 + 1) + 2 decode (2) + cached turn2 reuse=24 keep=32 (1 + 1) = 29 passes.
+        const EXPECTED_PASSES: u64 = 29;
+        const STREAM_BUF_BYTES: usize = 16_892_928;
+
+        for (label, resident, min_vram_saved, pass_bytes) in [
+            ("baseline_24", 24usize, 0usize, 0u64),
+            ("streaming_a_18_6", 18, 64 << 20, 97_099_776),
+            ("streaming_b_12_12", 12, 150 << 20, 196_328_448),
+        ] {
             let mut gpu = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(resident))?;
             gpu.gpu.sync()?;
             let (free, total) = gpu.gpu.mem_info()?;
-            eprintln!("{label}: loaded used {} B, free {free} B, total {total} B", total - free);
+            let used = total - free;
+            eprintln!("{label}: loaded used {used} B, free {free} B, total {total} B | {}", rss_status());
 
             let t0 = Instant::now();
             let pf = gpu.prefill(&prompt)?;
             let pf_ms = t0.elapsed().as_secs_f64() * 1e3;
             gpu.save_state()?;
+
             let t1 = Instant::now();
-            let mut rows = vec![pf];
-            for tok in decode { rows.push(gpu.step(tok)?); }
+            let mut greedy_tokens = Vec::with_capacity(16);
+            let mut greedy_logits = vec![pf];
+            for _ in 0..16 {
+                let tok = argmax(greedy_logits.last().unwrap());
+                greedy_tokens.push(tok);
+                greedy_logits.push(gpu.step(tok)?);
+            }
             let dec_ms = t1.elapsed().as_secs_f64() * 1e3;
+
             gpu.restore_state()?;
-            let replay = gpu.step(decode[0])?;
-            compare(&format!("{label} restore/replay"), &replay, &rows[1], 1e-6, 1e-5)?;
-            eprintln!("{label}: prefill {:.3} ms, decode {:.3} ms, stats {:?}", pf_ms, dec_ms, gpu.stream_stats());
+            let replay = gpu.step(greedy_tokens[0])?;
+            compare(&format!("{label} restore/replay"), &replay, &greedy_logits[1], 1e-6, 1e-5)?;
+
+            gpu.reset()?;
+            gpu.prefill(&prompt[..17])?;
+            let split_logits = gpu.prefill(&prompt[17..])?;
+            compare(&format!("{label} split vs full prefill"), &split_logits, &greedy_logits[0], 1e-4, 0.002)?;
+
+            gpu.reset()?;
+            let (t1_logits, reused1) = gpu.prefill_cached(&turn1, 0, 24)?;
+            assert_eq!(reused1, 0, "{label} turn1 reused");
+            let mut t1_tok = argmax(&t1_logits);
+            for _ in 0..2 {
+                let l = gpu.step(t1_tok)?;
+                t1_tok = argmax(&l);
+            }
+            let (t2_logits, reused2) = gpu.prefill_cached(&turn2, 0, 32)?;
+            assert_eq!(reused2, 24, "{label} turn2 must reuse 24 cached tokens");
+
+            eprintln!("{label}: prefill {:.3} ms, decode 16 tok {:.3} ms, stats {:?} | {}",
+                pf_ms, dec_ms, gpu.stream_stats(), rss_status());
 
             if resident == 24 {
-                baseline_logits = rows;
+                assert!(gpu.stream_stats().is_none(), "baseline must not activate DenseStream");
+                baseline_used = used;
+                baseline_greedy_tokens = greedy_tokens;
+                baseline_greedy_logits = greedy_logits;
+                baseline_split_logits = split_logits;
+                baseline_turn1_logits = t1_logits;
+                baseline_turn2_logits = t2_logits;
             } else {
-                for (i, (got, base)) in rows.iter().zip(&baseline_logits).enumerate() {
-                    compare(&format!("{label} row {i} vs baseline"), got, base, 1e-4, 1e-3)?;
-                    assert_eq!(argmax(got), argmax(base), "{label} row {i} argmax mismatch");
+                assert!(used < prev_used, "{label}: VRAM used {used} did not decrease below {prev_used}");
+                assert!(baseline_used.saturating_sub(used) >= min_vram_saved,
+                    "{label}: VRAM saving {} B < expected minimum {min_vram_saved} B", baseline_used.saturating_sub(used));
+                assert_eq!(greedy_tokens, baseline_greedy_tokens, "{label}: greedy token sequence mismatch");
+                for (i, (got, base)) in greedy_logits.iter().zip(&baseline_greedy_logits).enumerate() {
+                    compare(&format!("{label} greedy row {i} vs baseline"), got, base, 1e-6, 1e-5)?;
                 }
+                compare(&format!("{label} split prefill vs baseline"), &split_logits, &baseline_split_logits, 1e-6, 1e-5)?;
+                compare(&format!("{label} turn1 cached vs baseline"), &t1_logits, &baseline_turn1_logits, 1e-6, 1e-5)?;
+                compare(&format!("{label} turn2 cached vs baseline"), &t2_logits, &baseline_turn2_logits, 1e-6, 1e-5)?;
+
+                let (res, total_layers, buf_bytes, htod_bytes, htod_transfers) =
+                    gpu.stream_stats().context("expected active DenseStream stats")?;
+                assert_eq!((res, total_layers, buf_bytes), (resident, 24, STREAM_BUF_BYTES));
+                assert_eq!(htod_transfers, EXPECTED_PASSES * (24 - resident) as u64, "{label} H2D transfer count");
+                assert_eq!(htod_bytes, EXPECTED_PASSES * pass_bytes, "{label} H2D byte volume");
             }
+            prev_used = used;
         }
         Ok(())
     }

@@ -198,6 +198,24 @@ struct DenseStream {
 
 const STREAM_ALIGN: usize = 256;
 
+struct PackedStreamSpec {
+    il: usize,
+    name: &'static str,
+    off: usize,
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    len: usize,
+    scale: f32,
+}
+
+struct PackedDenseStream {
+    resident_layers: usize,
+    max_bytes: usize,
+    layers: Vec<Vec<u8>>,
+    specs: Vec<PackedStreamSpec>,
+}
+
 fn stream_layer_tensors(c: &crate::config::ModelConfig, il: usize) -> Vec<&'static str> {
     let mut names = vec!["attn_norm.weight", "post_attention_norm.weight"];
     if c.layers[il] == LayerKind::Delta {
@@ -215,10 +233,39 @@ fn stream_layer_tensors(c: &crate::config::ModelConfig, il: usize) -> Vec<&'stat
     names
 }
 
-fn build_dense_stream(m: &Model<'_>, gpu: &dyn Backend, resident_layers: usize) -> anyhow::Result<(DenseStream, HashMap<(usize, &'static str), GpuTensor>)> {
+fn pack_tensor_bytes(t: &crate::weights::Tensor<'_>, bytes: &mut Vec<u8>) -> anyhow::Result<(GgmlType, usize)> {
+    let ty = crate::backend::upload_type(t.ty);
+    if ty == GgmlType::F32 && t.ty == GgmlType::F16 {
+        let elems = t.rows.checked_mul(t.cols).context("dense stream F16 element count overflow")?;
+        let expected_src = elems.checked_mul(2).context("dense stream F16 byte size overflow")?;
+        ensure!(t.data.len() == expected_src,
+            "dense stream F16 tensor byte length {} != expected {}", t.data.len(), expected_src);
+        let raw_len = elems.checked_mul(4).context("dense stream F32 byte size overflow")?;
+        let mut f = vec![0f32; elems];
+        crate::quant::dequant_row(GgmlType::F16, t.data, &mut f);
+        bytes.reserve(raw_len);
+        for v in f { bytes.extend_from_slice(&v.to_le_bytes()); }
+        Ok((ty, raw_len))
+    } else {
+        bytes.extend_from_slice(t.data);
+        Ok((ty, t.data.len()))
+    }
+}
+
+fn pack_dense_stream_layers(m: &Model<'_>, resident_layers: usize) -> anyhow::Result<PackedDenseStream> {
     let c = &m.cfg;
-    ensure!(resident_layers < c.n_layer && !c.is_moe() && c.hc_n == 0 && c.mhc_streams == 0 && c.n_embd_ple == 0,
-        "dense layer streaming requires a dense model with resident_layers < n_layer");
+    ensure!(
+        resident_layers < c.n_layer
+            && c.layers.len() == c.n_layer
+            && !c.is_moe()
+            && c.hc_n == 0
+            && c.mhc_streams == 0
+            && c.n_embd_ple == 0
+            && !c.attn_sinks
+            && c.idx_top_k == 0
+            && c.phys_layer.iter().copied().eq(0..c.n_layer),
+        "dense layer streaming requires a plain dense model without MoE, HC/mHC, PLE, sinks, QSA, or looped layers (resident_layers < n_layer)"
+    );
     let mut packed_layers = Vec::with_capacity(c.n_layer - resident_layers);
     let mut specs = Vec::new();
     let mut max_bytes = 0usize;
@@ -226,33 +273,43 @@ fn build_dense_stream(m: &Model<'_>, gpu: &dyn Backend, resident_layers: usize) 
         let mut bytes = Vec::new();
         for name in stream_layer_tensors(c, il) {
             let t = m.w.layer(il, name)?;
-            let off = bytes.len().next_multiple_of(STREAM_ALIGN);
+            let off = bytes.len().checked_next_multiple_of(STREAM_ALIGN).context("dense stream offset overflow")?;
             bytes.resize(off, 0);
-            let ty = crate::backend::upload_type(t.ty);
-            let raw_len = if ty == GgmlType::F32 && t.ty == GgmlType::F16 {
-                let mut f = vec![0f32; t.rows * t.cols];
-                crate::quant::dequant_row(GgmlType::F16, t.data, &mut f);
-                for v in f { bytes.extend_from_slice(&v.to_le_bytes()); }
-                4 * t.rows * t.cols
-            } else {
-                bytes.extend_from_slice(t.data);
-                t.data.len()
-            };
-            specs.push((il, name, off, ty, t.rows, t.cols, raw_len, t.scale));
+            let (ty, len) = pack_tensor_bytes(&t, &mut bytes)?;
+            let end = off.checked_add(len).context("dense stream tensor end overflow")?;
+            ensure!(end == bytes.len(), "dense stream packed length mismatch for blk.{il}.{name}");
+            specs.push(PackedStreamSpec { il, name, off, ty, rows: t.rows, cols: t.cols, len, scale: t.scale });
         }
-        max_bytes = max_bytes.max(bytes.len().next_multiple_of(STREAM_ALIGN));
+        let aligned = bytes.len().checked_next_multiple_of(STREAM_ALIGN).context("dense stream layer size overflow")?;
+        max_bytes = max_bytes.max(aligned);
         packed_layers.push(bytes);
     }
-    let buf = gpu.alloc(max_bytes.max(STREAM_ALIGN))?;
-    let mut map = HashMap::with_capacity(specs.len());
-    for (il, name, off, ty, rows, cols, len, scale) in specs {
-        let gt = GpuTensor::new(ty, rows, cols, Buf::new(buf.addr() + off as u64, len, buf.clone())).with_scale(scale);
-        map.insert((il, name), gt);
+    Ok(PackedDenseStream { resident_layers, max_bytes: max_bytes.max(STREAM_ALIGN), layers: packed_layers, specs })
+}
+
+fn build_dense_stream(m: &Model<'_>, gpu: &dyn Backend, resident_layers: usize) -> anyhow::Result<(DenseStream, HashMap<(usize, &'static str), GpuTensor>)> {
+    let packed = pack_dense_stream_layers(m, resident_layers)?;
+    let buf = gpu.alloc(packed.max_bytes)?;
+    ensure!(buf.len() >= packed.max_bytes,
+        "dense stream staging buffer too small: {} < {}", buf.len(), packed.max_bytes);
+    ensure!(buf.addr() % STREAM_ALIGN as u64 == 0,
+        "dense stream staging buffer misaligned: {:#x}", buf.addr());
+    let mut map = HashMap::with_capacity(packed.specs.len());
+    for s in packed.specs {
+        let end = s.off.checked_add(s.len).context("dense stream view end overflow")?;
+        ensure!(end <= buf.len(),
+            "dense stream view blk.{}.{} ({}..{end}) exceeds staging buffer ({})", s.il, s.name, s.off, buf.len());
+        let off_u64 = u64::try_from(s.off).context("dense stream offset u64 overflow")?;
+        let addr = buf.addr().checked_add(off_u64).context("dense stream device address overflow")?;
+        ensure!(addr % STREAM_ALIGN as u64 == 0,
+            "dense stream view blk.{}.{} misaligned: {addr:#x}", s.il, s.name);
+        let gt = GpuTensor::new(s.ty, s.rows, s.cols, Buf::new(addr, s.len, buf.clone())).with_scale(s.scale);
+        map.insert((s.il, s.name), gt);
     }
     Ok((DenseStream {
-        resident_layers,
+        resident_layers: packed.resident_layers,
         buf,
-        layers: packed_layers,
+        layers: packed.layers,
         htod_bytes: std::cell::Cell::new(0),
         htod_transfers: std::cell::Cell::new(0),
     }, map))
@@ -958,16 +1015,22 @@ impl<'a> GpuModel<'a> {
         self.stream.as_ref().map(|s| (s.resident_layers, self.m.cfg.n_layer, s.buf.len(), s.htod_bytes.get(), s.htod_transfers.get()))
     }
 
+    /// Whether CUDA Graph capture/launch is allowed for this model (disabled for host LoRA and dense layer streaming).
+    fn graph_allowed(&self) -> bool { !self.lora_host && self.stream.is_none() }
+
     /// Synchronously copy streamed layer `il` into the reusable GPU buffer before executing it.
     pub(super) fn stage_stream_layer(&self, il: usize) -> anyhow::Result<()> {
         let Some(ds) = &self.stream else { return Ok(()) };
         if il < ds.resident_layers { return Ok(()); }
-        let bytes = &ds.layers[il - ds.resident_layers];
+        let idx = il.checked_sub(ds.resident_layers).context("dense stream layer index underflow")?;
+        let bytes = ds.layers.get(idx).with_context(|| format!("dense stream missing layer {il}"))?;
+        ensure!(bytes.len() <= ds.buf.len(),
+            "dense stream layer {il} ({} B) exceeds staging buffer ({} B)", bytes.len(), ds.buf.len());
         self.gpu.sync()?;
         self.gpu.htod(bytes, &ds.buf, 0)?;
         self.gpu.sync()?;
-        ds.htod_bytes.set(ds.htod_bytes.get() + bytes.len() as u64);
-        ds.htod_transfers.set(ds.htod_transfers.get() + 1);
+        ds.htod_bytes.set(ds.htod_bytes.get().checked_add(bytes.len() as u64).context("dense stream H2D byte counter overflow")?);
+        ds.htod_transfers.set(ds.htod_transfers.get().checked_add(1).context("dense stream H2D transfer counter overflow")?);
         Ok(())
     }
 
@@ -1086,6 +1149,8 @@ impl<'a> GpuModel<'a> {
         };
         let (dense_stream, stream_tensors) = match stream_resident {
             Some(res) => {
+                ensure!(range == (0..c.n_layer) && ns == 1,
+                    "dense layer streaming requires single-device full-layer range and one slot");
                 let (ds, map) = build_dense_stream(m, &*gpu, res)?;
                 (Some(ds), map)
             }
@@ -1095,6 +1160,9 @@ impl<'a> GpuModel<'a> {
         let lt = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {
             if let Some(gt) = stream_tensors.get(&(il, s)) {
                 return Ok(gt.clone());
+            }
+            if stream_resident.is_some_and(|res| il >= res) {
+                anyhow::bail!("dense layer streaming: unexpected tensor blk.{il}.{s} not in stream layout");
             }
             let p = c.phys_layer.get(il).copied().unwrap_or(il);
             if p != il && !m.w.g.tensors.contains_key(&format!("blk.{il}.{s}")) {
@@ -2292,7 +2360,7 @@ impl<'a> GpuModel<'a> {
         let id: Vec<_> = self.rows.iter().map(|&(sl, p)| (sl, gq_min(p, 1) == 0)).collect();
         let n = self.row_keys.len() as u64;
         let key = 1 << 63 | *self.row_keys.entry(id).or_insert(n);
-        if !self.lora_host { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
+        if self.graph_allowed() { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
         self.finish(nt, 0, None)?;
@@ -3310,7 +3378,7 @@ impl<'a> GpuModel<'a> {
                 }
                 Ok(())
             };
-            if !self.lora_host {
+            if self.graph_allowed() {
                 let key = 0x2FC0_0000_0000_0000u64 | self.graph_tag | (keep as u64) | ((self.cur as u64) << 16) | ((self.first as u64) << 24);
                 g.graph(key, &mut do_rollback)?;
             } else {
@@ -3389,7 +3457,7 @@ impl<'a> GpuModel<'a> {
             pascal::check_kv(self, nt)?;
         }
         let gq = gq_min(self.pos, nt);
-        if !self.lora_host {
+        if self.graph_allowed() {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 } | (self.windowed(self.cur) as u64) << 2;
             self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48, &mut || self.forward(nt, gq, None))
@@ -3581,7 +3649,7 @@ impl<'a> GpuModel<'a> {
         let steps: Vec<i32> = (0..nt).flat_map(|t| [(start_pos + t) as i32, 0]).collect();
         self.gpu.put(&steps, &df.ctx_step, 0)?;
         let key = 0xDFC0_0000_0000_0000u64 | nt as u64 | ((self.cur as u64) << 16);
-        if !self.lora_host {
+        if self.graph_allowed() {
             self.gpu.graph(key, &mut || self.dflash_commit_forward(nt))?;
         } else {
             self.dflash_commit_forward(nt)?;
@@ -3848,7 +3916,7 @@ impl<'a> GpuModel<'a> {
                 | (u64::from(greedy)) << 10
                 | (u64::from(use_short)) << 11
                 | ((tail.cur as u64) << 16);
-            if !tail.lora_host {
+            if tail.graph_allowed() {
                 tail.gpu.graph(key, &mut || tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy))?;
             } else {
                 tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy)?;
@@ -3879,7 +3947,7 @@ impl<'a> GpuModel<'a> {
                         }
                     }
                     tail.gpu.put(&x_host, &df.x, 0)?;
-                    if !tail.lora_host {
+                    if tail.graph_allowed() {
                         tail.gpu.graph(key, &mut || tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy))?;
                     } else {
                         tail.dflash_block_forward(b_len, gq_swa, gq_full, greedy)?;
@@ -4444,7 +4512,7 @@ impl<'a> GpuModel<'a> {
         // `run` keys are token counts (below 8); the top bit keeps these keys apart from them.
         let gq = gq_min(h.pos, nt);
         let key = { let mut s = std::hash::DefaultHasher::new(); (hid, nt, head, gq, self.cur, short_on).hash(&mut s); s.finish() | 1 << 63 };
-        if !self.lora_host { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
+        if self.graph_allowed() { g.graph(key, &mut || self.mtp_forward(hid, nt, head, gq, false, short_on))?; } else { self.mtp_forward(hid, nt, head, gq, false, short_on)?; }
         let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
         let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
         if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
