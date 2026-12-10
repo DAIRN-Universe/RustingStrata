@@ -101,47 +101,75 @@ PYBUILD
 printf '%s\n' "$bundle"
 ```
 
-Copy the bundle and check out the matching runner revision on Lenovo. Cargo and Python are unnecessary for L2–L4 with `--lib-bin`. Use an x86-64-v3 Linux host with compatible glibc/system libraries (`ldd` on both hosts), GNU Bash/coreutils and GNU time. Use the NVIDIA driver exposing `libcuda.so.1` and the tested NVRTC 12.9.86 plus its companion builtins. Use the installed Compute Sanitizer from the validated CUDA 12.x environment. Retain actual paths, library hashes and versions. No toolkit installation or update is part of this procedure. Select the GTX 1050 Mobile as visible CUDA device 0. The Rust probes check SM 6.1. Record the physical UUID to bind the evidence to Lenovo.
+### Package and transfer a prebuilt revision
+
+The commands above produce the **build record** on Acer. For L2–L4 transfers, run the packager against that record. It verifies the recorded clean source revision, portable flags and binary hashes, compares the committed runner's selected plans against the original revision, and checks exact test names against the ignored Rust harness. The package records the source revision and runner revision separately. The runner can be newer than the binary when the selected plans match.
+
+The package contains `lib-tests`, the committed runner, selected exact tests, revision/build metadata, original binary checksums, a package-wide SHA-256 manifest and short instructions. Use `--with-cli` only when the receiver needs the separate CLI test executable. The standalone runner serves L2–L4. L1 and full L5 use the checkout and build workflow. The package uses local system libraries, Bash, GNU utilities and GNU time. On Lenovo, run with the NVIDIA driver, NVRTC 12.9.86 and companion builtins, and the validated Compute Sanitizer for L3. An archive requires the corresponding decompressor. Git, Cargo and Python are unnecessary on Lenovo.
+
+On Acer, from the committed packaging checkout:
 
 ```bash
 set -euo pipefail
-: "${PASCAL_BUNDLE:?absolute path to transferred bundle}" "${STRATA_NVRTC:?absolute path to libnvrtc.so.12.9.86}"
-: "${RS05_B_GGUF:?absolute path to existing Bonsai 2B Q2_0}" "${RS05_CONTROL_LOGITS:?archived RS05-C control f32 file}"
-export STRATA_NVRTC RS05_B_GGUF RS05_CONTROL_LOGITS
-export CUDA_VISIBLE_DEVICES=$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader |
+build_record=/tmp/rustingstrata-rs06-fba8a80c.M5YcA2c3
+revision=fba8a80cbd20b5ef9624c59e658d6536f8e03ad7
+package="$HOME/rs06-hardware-$revision"
+read -r -p 'Lenovo SSH destination (user@host or alias): ' lenovo
+tools/pascal-bundle.sh --from "$build_record" --revision "$revision" --out "$package" \
+  --select L2:module --select L2:attention-16-4 --select L2:geometry \
+  --select L3:attention --select L4:bonsai --archive-zstd
+sha256sum "$package.tar.zst"
+scp "$package.tar.zst" "$lenovo:"
+# Alternatively add --deploy "$lenovo" to pascal-bundle.sh instead of calling scp.
+```
+
+Omit the archive option for direct directory transfer (`scp -r`) or use `--archive` for gzip. Without `--select`, the package permits the default L2–L4 groups and the module probe. For a restricted package, select each group or alias that will be used, including the focused 16/4 selection if required. Pass `--sanitizer` to the runner to narrow a packaged L3 group to one tool.
+
+On Lenovo, compare the archive hash with Acer's output, extract into a new directory, then check the file manifest before invoking its runner:
+
+```bash
+set -euo pipefail
+revision=fba8a80cbd20b5ef9624c59e658d6536f8e03ad7
+archive="$HOME/rs06-hardware-$revision.tar.zst"
+read -r -p 'Expected archive SHA-256 from Acer: ' archive_sha
+printf '%s  %s\n' "$archive_sha" "$archive" | sha256sum -c -
+package=$(mktemp -d "$HOME/rs06-hardware.XXXXXXXX")
+tar --zstd -xf "$archive" -C "$package"
+(cd "$package" && sha256sum --check --strict SHA256SUMS)
+test "$(cat "$package/revision")" = "$revision"
+
+: "${STRATA_NVRTC:?absolute path to libnvrtc.so.12.9.86}"
+: "${RS05_B_GGUF:?absolute path to existing Bonsai 2B Q2_0}"
+: "${RS05_CONTROL_LOGITS:?archived RS05-C control f32 file}"
+export STRATA_NVRTC RS05_B_GGUF
+CUDA_VISIBLE_DEVICES=$(nvidia-smi --query-gpu=name,uuid --format=csv,noheader |
   awk -F ', ' '/GTX 1050/ { uuid=$2; matches++ } END { if (matches != 1) exit 1; print uuid }')
 test -n "$CUDA_VISIBLE_DEVICES"
-test "$(git rev-parse HEAD)" = "$(cat "$PASCAL_BUNDLE/revision")"
-test -z "$(git status --porcelain --untracked-files=no)"
-(cd "$PASCAL_BUNDLE" && sha256sum -c binaries.sha256)
-ldd "$PASCAL_BUNDLE/lib-tests" "$PASCAL_BUNDLE/cli-tests"
-results=$(mktemp -d /tmp/pascal-lenovo.XXXXXXXX)
+export CUDA_VISIBLE_DEVICES
+results=$(mktemp -d "$HOME/pascal-lenovo.XXXXXXXX")
+# For an existing verified warm revision cache, set XDG_CACHE_HOME to its path
+# and omit the module-load probe below.
 export XDG_CACHE_HOME="$results/cache"
-compute-sanitizer --version > "$results/sanitizer-version.txt"
 nvidia-smi -q > "$results/nvidia-smi.txt"
 sha256sum "$STRATA_NVRTC" "$RS05_B_GGUF" "$RS05_CONTROL_LOGITS" > "$results/inputs.sha256"
 printf '2f386873be30bd84916e0876316db86b28959eeed6d5b1b4b4c4a421a1cb2c6b  %s\n' \
   "$RS05_CONTROL_LOGITS" | sha256sum -c -
-cp "$PASCAL_BUNDLE/"{revision,build.txt,build.time,binaries.sha256} "$results/"
-runner=tools/pascal-test.sh
-artifact=(--lib-bin "$PASCAL_BUNDLE/lib-tests")
 
-# Cold compilation and warm cache-hit checks, once per frozen revision.
+runner="$package/tools/pascal-test.sh"
+artifact=(--package --lib-bin "$package/lib-tests")
 "$runner" L2 --group module "${artifact[@]}" --timeout 1800s --out "$results/L2-module"
-
-# Warm kernel matrix. For incremental changes add --group NAME.
-"$runner" L2 "${artifact[@]}" --timeout 600s --out "$results/L2"
-
-# Run one group and tool at a time. Repeat for the selections in the table below.
-group=attention
-tool=racecheck
-"$runner" L3 --group "$group" --sanitizer "$tool" "${artifact[@]}" --timeout 600s \
-  --out "$results/L3-$group-$tool"
-
-# One ordinary model test and comparison with the archived logits.
+"$runner" L2 --group attention-16-4 "${artifact[@]}" --timeout 600s --out "$results/L2-priority"
+"$runner" L2 --group geometry "${artifact[@]}" --timeout 600s --out "$results/L2-geometry"
+for tool in memcheck synccheck initcheck racecheck; do
+  "$runner" L3 --group attention --sanitizer "$tool" "${artifact[@]}" \
+    --timeout 600s --out "$results/L3-attention-$tool"
+done
 "$runner" L4 "${artifact[@]}" --timeout 900s --out "$results/L4"
 cmp "$RS05_CONTROL_LOGITS" "$results/L4/bonsai-plain.f32"
 ```
+
+The runner checks the package again before selection or execution. It logs the original build configuration and package manifest hash, checks ELF dependencies with `ldd`, and probes driver-library resolution before a hardware test. The module probe confirms that the local NVRTC installation can load its companion builtins and compile the cubin. Record the software versions and physical UUID with the evidence. Use a warm cache for performance comparisons. The geometry group includes the focused 16/4 fixture and will repeat it if both commands are run.
+
 
 | Lenovo L3 checks for Issue #6 | Tool selections |
 | --- | --- |
@@ -178,3 +206,23 @@ CARGO_TARGET_DIR=/opt/rust/target/RustingStrata CARGO_PROFILE_TEST_OPT_LEVEL=0 \
 The RS05-U3 baseline is 2369.64 s for the complete Bonsai 2B Racecheck and approximately 8.6 GiB observed host RSS. The earlier plain Bonsai fixture took 84.14 s. The old run changed CPU Turbo during execution and did not record peak RSS or peak VRAM. Compare the sum of relevant warm L3 suite times and the separately measured L4 time against the prior workflow after Lenovo runs. Report per-suite maximum host RSS and sampled GPU memory with the measurement method. L3 samples kernel contracts while the old baseline instruments the full model, so report validation turnaround and coverage alongside the time delta. No hardware speedup or memory improvement has been measured on Acer. [RS05-FINAL §7](RS05-FINAL.md#7-полный-racecheck-и-базовый-замер-для-issue-6)
 
 Outstanding hardware checks are module/cache validation, the L2 matrix including 16/4 prefill, all applicable L3 groups with zero unresolved findings, Bonsai logits comparison, and timing/RSS/VRAM measurements. RS06 model context and runtime acceptance and RS07 transfer/lifetime/production equivalence remain their own gates. Keep Issue #6 open until the targeted run and comparison are recorded.
+
+## Minimal portable package measurements
+
+Acer measured the prior RS06 build record plus the actual history bundle `/tmp/rs06-transfer.1T7QUWBO/rs06-source.bundle`. The original `lib-tests` was 309,790,064 B, `cli-tests` was 347,342,032 B, and the Git bundle was 40,768,952 B. Build metadata and logs totaled 140,675 B. The runner was inside the Git history, so the original transfer had zero separate script bytes. ELF debug sections occupied 271,396,453 B in the library and 340,568,053 B in the CLI. Omitting the CLI gives the largest uncompressed saving.
+
+| Metric | Original | Optimized | Improvement |
+| --- | ---: | ---: | ---: |
+| Total package payload, uncompressed files | 698,041,723 B | 309,814,301 B | 388,227,422 B smaller (55.6%) |
+| File payload offered for transfer | 698,041,723 B | 74,076,176 B Zstandard archive | 623,965,547 B smaller (89.4%) |
+| Transmitted SSH bytes and transfer time | NOT RUN | NOT RUN | NOT RUN |
+| Preparation, reusing prebuilt tests | 2.37 s | 1.56 s directory / 3.88 s Zstandard | 0.81 s faster directory preparation / 1.51 s slower with compression |
+| Local unpack step | 2.27 s Git clone | 0.61 s Zstandard extraction | 1.66 s faster (73.1%) |
+
+Preparation timing is a local reproduction from the same binaries. The legacy comparison copied the build record, recreated the Git bundle and verified the binary hashes. Git can produce a slightly different pack size when recreated. Unpack compares the original checkout step with archive extraction. These times exclude transfer, test execution, and the 655.39 s original compilation. Gzip produced 79,159,775 B, with 9.83 s preparation and 2.98 s extraction in the host trial. Times are individual observed runs on Acer and depend on filesystem and cache conditions.
+
+An Acer-only `objcopy --strip-debug` experiment yielded a 38,060,616 B library with a separate 275,155,448 B debug file. One exact CPU test passed on the stripped copy. This does not establish Compute Sanitizer source attribution or diagnostic parity. The packaging workflow ships the original executable byte-for-byte and retains all debug information. The original artifacts remain on Acer. Paths embedded in debug information still refer to the Acer build tree. A tool that needs to open a source file may require path mapping or a targeted export from the recorded revision.
+
+Host verification passed for both archive formats, manifest verification after extraction, exact L2/L3/L4 discovery, explicit CLI inclusion, simulated SCP argument handling and rejection of a wrong build revision, a modified binary, an unselected group and a substituted executable. A standalone preflight outside Git reported the recorded RS06 revision and NOT RUN on Acer without NVIDIA tooling. A simulated missing shared library also reported NOT RUN. Cargo and Git stubs were never invoked during standalone execution. Existing runner tests covered zero tests, ignore, exit propagation, signal, timeout and sanitizer verdicts. Evidence from these host trials is under `/tmp/rs06-minimal-check.rOOnDjxK/` on Acer.
+
+**GO for subsequent Lenovo deployment.** The active RS06 validation keeps its original package. After it finishes, verify the new manifest and binary SHA against the original, compare the selected test names, and run the priority 16/4 case, the four attention sanitizers and L4 Bonsai 2B with the same NVRTC, driver, fixture and warm cubin. Compare numerical diagnostics and sanitizer summaries, including source attribution where present, against the original run. Compare Bonsai logits byte-for-byte with the archived control and keep both raw logs. Real transfer timing, Lenovo execution and sanitizer equivalence are pending. Keep Issue #6 open until hardware verification is complete.

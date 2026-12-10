@@ -14,6 +14,7 @@ Usage: tools/pascal-test.sh L1|L2|L3|L4|L5 [options]
   --sanitizer TOOL     L3 only: racecheck, memcheck, synccheck, initcheck, or all
   --timeout DURATION   Per-test GNU timeout (default: 600s; L5: 5400s)
   --build-timeout DURATION  Per-build timeout (default: 1800s)
+  --package            Require a verified standalone L2–L4 package
   --lib-bin PATH       Prebuilt Rust library test executable
   --cli-bin PATH       Prebuilt Rust CLI test executable (L1/L5)
   --out DIRECTORY      New directory for run evidence
@@ -29,11 +30,12 @@ invocation=("$0" "$@")
 level=${1:-}
 case $level in ''|-h|--help) usage; exit 0 ;; esac
 shift
-group=all sanitizer=all limit= build_limit=1800s lib_bin= cli_bin= out= list=0 full=0
+group=all sanitizer=all limit= build_limit=1800s lib_bin= cli_bin= out= list=0 full=0 package=0
 while (($#)); do
   case $1 in
     --list) list=1; shift; continue ;;
     --full) full=1; shift; continue ;;
+    --package) package=1; shift; continue ;;
   esac
   (($# >= 2)) || die "Missing value for $1"
   case $1 in
@@ -180,12 +182,52 @@ done
 if [[ $stages == *L2* && $stages != L2 && $group != all ]]; then
   printf '%s\n' "${groups[@]}" | grep -Fxq "$group" || die "Unknown group: $group"
 fi
-if ((list)); then
-  printf 'TARGET\tGROUP\tSANITIZER\tEXACT_TEST\n'
+if [[ -e SHA256SUMS || -e plan.tsv ]]; then package=1; fi
+selection() {
+  local i
   for i in "${!names[@]}"; do
     printf '%s\t%s\t%s\t%s\n' "${targets[i]}" "${groups[i]}" "${tools[i]}" "${names[i]}"
   done
+}
+verify_package() {
+  local files=(README.txt build.txt build-binaries.sha256 lib-tests plan.tsv revision runner-revision tools/pascal-test.sh)
+  local file
+  [[ $stages =~ ^L[234]$ ]] || die "Standalone packages run L2, L3 and L4"
+  if [[ -e cli-tests ]]; then files+=(cli-tests); fi
+  for file in "${files[@]}" SHA256SUMS; do
+    [[ -f $file && ! -L $file ]] || die "Missing or invalid package file: $file"
+  done
+  cmp -s SHA256SUMS <(sha256sum -- "${files[@]}") || die "Standalone package checksum verification failed"
+  revision=$(<revision)
+  runner_revision=$(<runner-revision)
+  [[ $revision =~ ^[0-9a-f]{40}$ && $runner_revision =~ ^[0-9a-f]{40}$ ]] || die "Invalid package revision metadata"
+  grep -Fxq 'RUSTFLAGS=-C target-cpu=x86-64-v3' build.txt &&
+    grep -Fxq "Source exported via git archive from revision $revision" build.txt ||
+    die "Package build provenance does not match its revision or portable flags"
+  grep -Fxq "$(grep -E '  lib-tests$' SHA256SUMS)" build-binaries.sha256 ||
+    die "Package library executable does not match the build checksum"
+  if [[ -e cli-tests ]]; then
+    grep -Fxq "$(grep -E '  cli-tests$' SHA256SUMS)" build-binaries.sha256 ||
+      die "Package CLI executable does not match the build checksum"
+  fi
+  if [[ -n $lib_bin ]]; then
+    [[ $(realpath -e -- "$lib_bin") == "$root/lib-tests" ]] || die "--lib-bin must name the verified package executable"
+  fi
+  [[ -z $cli_bin ]] || die "--cli-bin is not used by standalone hardware levels"
+  lib_bin=$root/lib-tests
+  [[ -x $lib_bin ]] || die "Package library test binary is not executable"
+  while IFS= read -r row; do
+    grep -Fxq -- "$stages"$'\t'"$row" plan.tsv || die "Selection is outside the verified package plan: $stages $row"
+  done < <(selection)
+}
+if ((package)); then verify_package; fi
+if ((list)); then
+  printf 'TARGET\tGROUP\tSANITIZER\tEXACT_TEST\n'
+  selection
   exit 0
+fi
+if ((!package)); then
+  revision=$(git rev-parse --verify HEAD) || die "Run from a Git checkout or a verified standalone package"
 fi
 
 if [[ -n $out ]]; then
@@ -260,8 +302,14 @@ run() {
 }
 
 {
-  git rev-parse HEAD
-  git status --porcelain --untracked-files=no
+  printf 'source_revision=%s\n' "$revision"
+  if ((package)); then
+    printf 'runner_revision=%s\n' "$runner_revision"
+    sha256sum SHA256SUMS
+    cat build.txt
+  else
+    git status --porcelain --untracked-files=no
+  fi
   uname -a
   printf 'requested command '
   printf '%q ' "${invocation[@]}"
@@ -283,6 +331,18 @@ if ! command -v timeout >/dev/null || [[ ! -x /usr/bin/time ]]; then
   label=prerequisites; record 'NOT RUN' - 0 'GNU timeout and /usr/bin/time are required'; exit 2
 fi
 lib_reason= cli_reason= hw_reason= model_reason=
+check_libraries() {
+  local file=$1 log=$2
+  ldd "$file" > "$log" 2>&1 && ! grep -q 'not found' "$log"
+}
+if ((package)); then
+  label=package-libraries
+  if ! command -v ldd >/dev/null; then
+    record 'NOT RUN' - 0 'ldd is required to check shared libraries'; exit 2
+  elif ! check_libraries "$lib_bin" "$out/ldd-lib-tests.log"; then
+    record 'NOT RUN' - 0 'test shared libraries unavailable, see ldd-lib-tests.log'; exit 2
+  fi
+fi
 resolve() {
   local binary=$1 target=$2 artifact=$3
   local -n path=$binary reason=${binary%%_*}_reason
@@ -330,6 +390,12 @@ if [[ " ${targets[*]} " =~ \ (gpu|model)\  ]]; then
     hw_reason='no visible SM 6.1 device, see gpu.log'
   elif [[ ${STRATA_NVRTC:-} != /* || ! -r ${STRATA_NVRTC:-} ]]; then
     hw_reason='set STRATA_NVRTC to the readable absolute NVRTC library path'
+  elif ((package)) && ! check_libraries "$STRATA_NVRTC" "$out/ldd-nvrtc.log"; then
+    hw_reason='NVRTC shared libraries unavailable, see ldd-nvrtc.log'
+  elif ((package)) && ! LD_TRACE_LOADED_OBJECTS=1 LD_PRELOAD=libcuda.so.1 /bin/true > "$out/libcuda.log" 2>&1; then
+    hw_reason='CUDA driver library check failed, see libcuda.log'
+  elif ((package)) && ! grep -Eq 'libcuda\.so\.1 => /' "$out/libcuda.log"; then
+    hw_reason='CUDA driver library unavailable, see libcuda.log'
   elif [[ ${XDG_CACHE_HOME:-} != /* ]]; then
     hw_reason='set XDG_CACHE_HOME to an absolute revision cache directory'
   else
