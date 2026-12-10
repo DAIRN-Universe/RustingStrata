@@ -24,7 +24,7 @@
 | Этап | Содержание | Статус |
 |---|---|---|
 | RS05 — Final Validation | Racecheck Bonsai, `cmp` логитов с контролем 1.7.0, итоговая приёмка | **открыт / NO-GO** |
-| RS06 — Bonsai Practical Runtime | Практическое использование Bonsai 2B: контекст, Chat, существующие interface и API | планируется |
+| RS06 — Bonsai Practical Runtime | Практическое использование Bonsai 2B: контекст 512–4096, Chat, `interface` и API ([RS06-B.md](RS06-B.md)) | **IMPLEMENTED — PENDING VALIDATION** |
 | RS07 — Dense Layer Streaming | Послойное выполнение, бюджет RAM/VRAM, запуск и численная валидация Bonsai 9B | планируется |
 | RS08 — Performance Optimization | RS04-D, оптимизация передачи весов, DP4A prefill, KV q8_0 | планируется |
 | RS09 — Dense Architecture Extension | Поддержка других Dense-моделей по отдельному ТЗ | планируется |

@@ -1,75 +1,57 @@
-# RS06-A — Инвентаризация CLI-гейтов и путей исполнения Bonsai 2B
+# RS06-A — Политика совместимости SM 6.1 и инвентаризация CLI-гейтов
 
-Статус: статический анализ кода ревизии `bab7f466` (код совпадает с `fdda7373`), **код не менялся, сборок и запусков не было**. RS06 не начат: RS05 открыт (NO-GO до Racecheck Bonsai, см. [RS05-FINAL.md](RS05-FINAL.md)), ТЗ RS06 не утверждено. Отчёт — материал для будущего ТЗ.
+Статус: **локальный патч выполнен** (исключение владельца только для RS06-A; статус аппаратной приёмки RS05 в [RS05-FINAL.md](RS05-FINAL.md) не изменён и остаётся `NO-GO` до прохождения Racecheck Bonsai). Сборка и тесты на Acer не запускались (отсутствуют `cargo` и GPU); требуется прогон на Lenovo.
 
-## 1. Как работает экспериментальный режим
+## 1. Разделение ограничений
 
-Включается `STRATA_EXPERIMENTAL_PASCAL=1` ([`experimental_pascal()`](../../src/main.rs#L2199)). После этого `run()` вызывает `check_pascal_cmd` ([L2210](../../src/main.rs#L2210)) до выполнения любой команды.
-
-| Команда | В режиме Pascal | Основание |
+| Категория | Что относится | Где проверяется |
 |---|---|---|
-| `generate`, `score` | допускаются при выполнении `check_pascal_options` | `check_pascal_cmd` |
-| `chat`, `serve`, `interface`, остальные | **отклоняются**: «available only for generate and score» | ветка `_ => bail!` |
+| **Аппаратные ограничения SM 6.1** | Явный `--gpu --backend cuda`, одно устройство, без silent fallback; запрет Tensor Core / `mma.sync` и `ATTN_F16X2`; 48 KiB shared memory; CUDA Graph отключён | `check_pascal_options` ([src/main.rs](../../src/main.rs#L791)), `cuda::mod` / ядра |
+| **Требования совместимости модели** | Архитектура `qwen35`; геометрия `(24, 2048, 6144, 248320)`, `(8, 2, 256, 64)`; `rope_base = 10_000_000.0`, `eps = 1e-6`, `mrope_sections = [11, 11, 10, 0]`, `q_gate`, `!k_interleave`; параметры SSM/DeltaNet `(16, 16, 128, 128, 4)`, `ssm_d_inner = 2048`; Hadamard (`dense`, `block = 512`, `version = 2`, `sign_mode = "explicit"`); расписание слоёв `0..24` (каждый 4-й `Attn`, остальные `Delta`); ровно 320 тензоров (`file == 0`) с точными именами, формами и типами (`42` / `0`) | `check_bonsai` и `check_inventory` ([src/gpu_model/pascal.rs](../../src/gpu_model/pascal.rs#L4-L87)) |
+| **Временные запреты до аппаратной проверки** | Команды `chat`, `serve`, `interface`; `ctx > 256`; `--chunk` вне `4..=32` / не кратный 4 / `dynamic`; `--kv` кроме `f16`; `--llama-numerics`; `--image`/`--video`; draft/MTP/ngram/adapters/caches; `prefill_cpu`, `cpu_frac`, `host_share`, `tail_skip`, `short`; MoE/mHC/PLE/SWA | `check_pascal_cmd` ([src/main.rs](../../src/main.rs#L2210)), `check_pascal_options`, `check_bonsai` |
 
-Следствие для RS06: `chat`, `interface` и API (`serve`) на Pascal сейчас недоступны вообще. Для RS06-D/E/F потребуются новые разрешения в этом гейте и проверка соответствующих путей.
+## 2. Матрица изменений в загрузчике (`src/gpu_model/pascal.rs`)
 
-## 2. Гейты на уровне CLI (`check_pascal_options`, [L791](../../src/main.rs#L791))
-
-| Гейт | Ограничение | Для RS06 |
+| Проверка | Было | Стало (RS06-A) |
 |---|---|---|
-| `--gpu --backend cuda`, одно устройство | обязательны | оставить |
-| `--parallel <= 1`, без `--split` | один слот | API/интерфейс — один слот |
-| `--cpu-fallback` | запрещён | оставить (явный отказ) |
-| `--chunk dynamic` | отклоняется (D1–D3) | оставить, `--chunk` фиксированный |
-| KV | только FP16 K/V, без `--llama-numerics` | `q8_0` — RS08 |
-| draft/MTP, ngram, lookup/prompt cache, adapters | запрещены | оставить |
-| prefill CPU, `cpu_frac`, `host_share`, `tail_skip`, `short` | запрещены | `short` — RS04-D (RS08) |
-| `--image`, `--video` | только текстовый prompt | оставить |
+| `general.name == "Ternary-Bonsai-2-2B"` | обязательна | **убрана** |
+| Размер файла GGUF `== 546_689_504` B | обязателен | **убрана** |
+| `arch == "qwen35"` + геометрия + SSM + Hadamard | обязательна | **оставлена** |
+| Расписание слоёв `0..24` без MoE/mHC/PLE/SWA/адаптеров | обязательна | **оставлена** |
+| `check_inventory`: 320 тензоров, формы, типы (`42`/`0`), `file == 0` | обязательна | **оставлена** |
+| `ctx <= 256`, `chunk` кратен 4 в `4..=min(32, ctx)` | обязательна | **оставлена** |
 
-## 3. Гейты загрузчика (`src/gpu_model/pascal.rs`, жёстко под один файл)
+## 3. Командные гейты, явный `serve` и запуск без аргументов
 
-| Гейт | Значение | Влияние на RS06 |
-|---|---|---|
-| Контекст | `ctx <= 256`, chunk кратен 4 в `4..=min(32, ctx)` | **главный блокер RS06-B**: нужен пересмотр ядер, KV и буферов, а не снятие `ensure!` |
-| Модель | `qwen35`, имя `Ternary-Bonsai-2-2B`, геометрия `8/2/256/64` | остаётся под capability-политикой RS06-A |
-| Размер GGUF | ровно 546 689 504 байт | жёсткая привязка к файлу, мешает другим квантованиям/сборкам |
-| Тензоры | ровно 320, типы и формы проверяются по списку | то же |
-| MoE, mHC, PLE, expert offload | запрещены | согласуется с решением об исключении MoE |
+- **При `STRATA_EXPERIMENTAL_PASCAL=1`:** `run()` вызывает `check_pascal_cmd` до открытия модели и до `Engine::runner`. Разрешены только текстовые `generate` и `score`. `chat`, `serve`, `interface` и запуск без аргументов (который строит `Cmd::Serve`) **отклоняются явно** с ошибкой `experimental Bonsai CUDA is available only for generate and score`; перехода на CPU нет.
+- **Без `STRATA_EXPERIMENTAL_PASCAL=1`:** обычное поведение upstream сохранено без изменений:
+  - **Явный `serve`:** `cpu_fallback = false`, на SM 6.1 обычный CUDA-бэкенд завершается ошибкой `min_arch_error` без отката на CPU.
+  - **Запуск без аргументов (`start()`, [L2172](../../src/main.rs#L2172)):** строит `serve --gpu --open` и выставляет `engine.cpu_fallback = true`, поэтому на SM 6.1 без opt-in печатает `no GPU backend (...), running on the CPU` и запускает сервер на CPU. Отдельная аппаратная проверка на Lenovo запланирована в RS06-F.
 
-Сборка потребует отдельной политики: что проверять (архитектура, геометрия, типы) вместо имени и размера файла, и как это не ослабит гарантию корректности.
+## 4. Изменённые файлы
 
-## 4. Запуск без аргументов (отдельно от явного `serve`)
+- [src/gpu_model/pascal.rs](../../src/gpu_model/pascal.rs) — удалены проверки `general.name` и размера файла `546_689_504` B в `check_bonsai`; добавлены синтетические CPU unit-тесты `rs06_a_allows_compatible_profile_with_other_name_and_size` и `rs06_a_rejects_incompatible_arch_geometry_and_tensors`.
+- [src/main.rs](../../src/main.rs) — добавлен unit-тест `rs06_a_pascal_gate_blocks_unapproved_commands` в `flag_tests`.
+- [docs/pascal/RS06-A.md](RS06-A.md) — данный отчёт.
 
-Путь: `start()` ([L2172](../../src/main.rs#L2172)). Без команды строится `serve --gpu --open`, затем **`engine.cpu_fallback = true`** ([L2187](../../src/main.rs#L2187)), затем вызывается `run(Cmd::Serve …)`. Запуск `serve` вручную `cpu_fallback` не включает: при отсутствии GPU там будет ошибка.
+CUDA-ядра, лимит `ctx <= 256`, `chat`/`interface`/`serve`, MoE и Bonsai 9B не изменялись.
 
-Что происходит на GTX 1050:
+## 5. Команды и статус проверок
 
-| Условие | Поведение | Оценка |
-|---|---|---|
-| `STRATA_EXPERIMENTAL_PASCAL=1` | `run()` вызывает `check_pascal_cmd` до `engine`; `Serve` отклоняется («only for generate and score»). Перехода на CPU **нет** | безопасно |
-| Переменная не задана | обычный CUDA-бэкенд отклоняет sm_61 (`min_arch_error`); из-за `cpu_fallback = true` в `open_model` ([L838](../../src/main.rs#L838)) печатается `no GPU backend (...), running on the CPU` и сервер работает **на CPU** | видимый, но не утверждённый и не проверенный откат |
+На Acer отсутствуют `cargo`/`rustc` и GPU, поэтому компиляция и запуск тестов здесь не выполнялись (`NOT RUN`).
 
-Это поведение upstream (двойной клик, окно с ошибкой). Для AGENTS.md («любой откат должен быть одобрен, виден и проверен») открыто два вопроса:
-1. Допускается ли вообще такой откат на Pascal без опт-ина. Варианты: принять как документированное upstream-поведение либо запретить для sm_61. Решает владелец; **код не менялся**.
-2. Проверка отдельно от явного `serve`: запуск без аргументов на Lenovo (a) с опт-ином — ожидается отказ без CPU, (b) без опт-ина — ожидается сообщение об откате на CPU, и должно быть решено, считается ли оно допустимым. Предлагается в рамках RS06-F, отдельным негативным тестом.
+Команды для запуска на Lenovo (по `tools/pascal-test.sh` и `--exact`):
 
-Тест для (a) в текущем наборе отсутствует (`rs05_u2_pascal_gate_*` проверяют только `generate`).
+```bash
+tools/pascal-test.sh fast
+cargo test --locked --lib gpu_model::pascal::tests::rs06_a_allows_compatible_profile_with_other_name_and_size -- --exact
+cargo test --locked --lib gpu_model::pascal::tests::rs06_a_rejects_incompatible_arch_geometry_and_tensors -- --exact
+cargo test --locked --bin rustingstrata flag_tests::rs06_a_pascal_gate_blocks_unapproved_commands -- --exact
+```
 
-## 5. Предварительная оценка подэтапов RS06
+## 6. Что осталось проверить на Lenovo
 
-| Подэтап | Вывод RS06-A |
-|---|---|
-| A | Нужна замена гейтов по имени и размеру файла на проверки архитектуры и геометрии; сохранить явные отказы |
-| B | Контекст >256 не сводится к флагу: сначала анализ ядер attention/prefill (SM 6.1, 48 KiB shared) и бюджета VRAM |
-| C | `check_pascal_cmd` не пускает `chat`; шаблон Bonsai/ChatML и stop-токены не проверялись на GPU-пути |
-| D | `chat` отклоняется; кроме разрешения команды надо проверить многоходовое состояние (recurrent state, `prefill_cached` на Pascal) |
-| E | `interface` запускает `open_model` с собранными аргументами; не пройдёт `check_pascal_cmd`. Нужна проверка, какие аргументы он формирует (`interface_args`, L4672) |
-| F | `serve` даёт `parallel`/слоты по умолчанию; режим Pascal требует один слот; нужна проверка `--parallel 1`, host-политик и отдельная проверка запуска без аргументов (§4) |
-| G | Регрессия Bonsai 2B по `RS-TEST.md`, уровень acceptance |
-
-## 6. Риски и открытые вопросы для ТЗ RS06
-
-- Расширение контекста затрагивает ядра и память, а не только CLI; нужен численный эталон для ctx >256.
-- Жёсткая привязка к одному GGUF мешает Bonsai 9B (RS07).
-- Решение по §4 (откат на CPU без опт-ина) нужно принять до RS06-F.
-- Не проверялось: фактическое поведение `chat`/`interface`/`serve` на CUDA Pascal. Все выводы — по коду, аппаратного подтверждения нет.
+1. Выполнить команды из §5 (проверка сборки, `fast` и 3 новых CPU-теста).
+2. Проверить регрессионный эталон `rs05_b_bonsai_cuda` (`tools/pascal-test.sh hardware` при необходимости).
+3. Проверить CLI `generate` с `STRATA_EXPERIMENTAL_PASCAL=1` на копии GGUF с изменёнными безвредными метаданными (другое `general.name` и размер) и негативный отказ на несовместимом GGUF до CUDA-вычислений.
+4. Для закрытия самого RS05 по-прежнему требуется только незавершённый `compute-sanitizer --tool racecheck` для `rs05_b_bonsai_cuda` ([RS05-FINAL.md](RS05-FINAL.md#L112-L115)).

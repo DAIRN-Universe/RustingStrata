@@ -2206,15 +2206,20 @@ fn check_pascal_arch(g: &Gguf) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The experimental Bonsai profile's command gate: text-only `generate` and `score` with the profile's options.
+/// The experimental Bonsai profile's command gate: text-only `generate`, `score`, `chat`, `serve`, and `interface`.
 fn check_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
     match cmd {
-        Cmd::Generate { engine, image, video, .. } => {
+        Cmd::Generate { engine, image, video, .. } | Cmd::Chat { engine, image, video, .. } => {
             anyhow::ensure!(image.is_empty() && video.is_none(), "experimental Bonsai requires a text prompt");
             engine.check_pascal_options()?;
         }
         Cmd::Score { engine, .. } => engine.check_pascal_options()?,
-        _ => anyhow::bail!("experimental Bonsai CUDA is available only for generate and score"),
+        Cmd::Serve { engine, host, .. } => {
+            anyhow::ensure!(host.parallel <= 1, "experimental Bonsai requires --gpu --backend cuda and one device/slot");
+            engine.check_pascal_options()?;
+        }
+        Cmd::Interface { .. } => {}
+        _ => anyhow::bail!("experimental Bonsai CUDA is available only for generate, score, chat, serve and interface"),
     }
     Ok(())
 }
@@ -2503,6 +2508,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let _ = BENCH_TEXT.set(text);
             }
             let g = engine.open_model(&model)?;
+            check_pascal_arch(&g)?;
             engine.own_warn(&g);
             engine.ctx = engine.ctx.max(pp.iter().max().unwrap_or(&0) + tg);
             if let Some(arch) = g.get("general.architecture").ok().and_then(|v| v.as_str()) {
@@ -2710,6 +2716,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 if !models.iter().any(|x| x.1 == p) { models.push(m); }
             }
             let mut args = interface_args(&mut std::io::stdin().lock(), models, rusting_strata::cuda::device_uuids().len())?;
+            if experimental_pascal() && args.iter().any(|a| a == "--gpu") && !args.iter().any(|a| a == "--backend") {
+                args.extend(["--backend".into(), "cuda".into()]);
+            }
             if let Ok(p) = std::path::Path::new(&args[2]).canonicalize() {
                 let keep: Vec<_> = std::iter::once(&p).chain(old.iter().filter(|&o| *o != p)).take(10).map(|p| p.to_string_lossy()).collect();
                 let _ = std::fs::create_dir_all(hist.parent().unwrap()).and_then(|_| std::fs::write(&hist, keep.join("\n") + "\n"));
@@ -2733,6 +2742,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             engine.own_calib(&model);
             engine.ds_env()?;
             let g = engine.open_model(&model)?;
+            check_pascal_arch(&g)?;
             engine.own_warn(&g);
             if g.get("general.architecture").ok().and_then(|v| v.as_str()) == Some("gemma4") {
                 anyhow::ensure!(video.is_none(), "--video is not supported for gemma4");
@@ -5378,6 +5388,7 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     }
     engine.own_calib(model);
     let g = engine.open_model(model)?;
+    check_pascal_arch(&g)?;
     engine.own_warn(&g);
     let arch = g.get("general.architecture")?.as_str().context("general.architecture")?;
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
@@ -6434,6 +6445,55 @@ mod flag_tests {
         assert!(e.contains("requires a text prompt"), "{e}");
         let e = pascal_gate(&["--chunk", "32", "--image", "a.png"]).unwrap_err().to_string();
         assert!(e.contains("requires a text prompt"), "{e}");
+    }
+
+    #[test]
+    fn rs06_a_pascal_gate_blocks_unapproved_commands() {
+        use clap::Parser;
+        let score = super::Cli::try_parse_from([
+            "rustingstrata", "score", "--model", "m.gguf", "--input", "in.txt",
+            "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0",
+        ]).unwrap().cmd.unwrap();
+        super::check_pascal_cmd(&score).unwrap();
+
+        for args in [
+            vec!["rustingstrata", "bench", "--model", "m.gguf", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0"],
+            vec!["rustingstrata", "stats"],
+        ] {
+            let cmd = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
+            let e = super::check_pascal_cmd(&cmd).unwrap_err().to_string();
+            assert!(e.contains("only for generate, score, chat, serve and interface"), "{e}");
+        }
+    }
+
+    #[test]
+    fn rs06_b_pascal_gate_allows_chat_serve_interface_and_rejects_invalid_modes() {
+        use clap::Parser;
+        for args in [
+            vec!["rustingstrata", "chat", "--model", "m.gguf", "--gpu", "--backend", "cuda", "--ctx", "4096", "--kv", "f16", "--mtp", "0"],
+            vec!["rustingstrata", "serve", "--gpu", "--backend", "cuda", "--ctx", "4096", "--kv", "f16", "--mtp", "0"],
+            vec!["rustingstrata", "interface"],
+        ] {
+            let cmd = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
+            super::check_pascal_cmd(&cmd).unwrap();
+        }
+
+        let chat_img = super::Cli::try_parse_from([
+            "rustingstrata", "chat", "--model", "m.gguf", "--image", "a.png",
+            "--gpu", "--backend", "cuda", "--ctx", "4096", "--kv", "f16", "--mtp", "0",
+        ]).unwrap().cmd.unwrap();
+        assert!(super::check_pascal_cmd(&chat_img).unwrap_err().to_string().contains("requires a text prompt"));
+
+        let serve_p2 = super::Cli::try_parse_from([
+            "rustingstrata", "serve", "--parallel", "2",
+            "--gpu", "--backend", "cuda", "--ctx", "4096", "--kv", "f16", "--mtp", "0",
+        ]).unwrap().cmd.unwrap();
+        assert!(super::check_pascal_cmd(&serve_p2).unwrap_err().to_string().contains("one device/slot"));
+
+        let Some(super::Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, mut engine }) =
+            super::Cli::try_parse_from(["rustingstrata", "serve", "--gpu", "--open"]).unwrap().cmd else { unreachable!() };
+        engine.cpu_fallback = true;
+        assert!(super::check_pascal_cmd(&super::Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, engine }).is_err());
     }
 
     #[test]

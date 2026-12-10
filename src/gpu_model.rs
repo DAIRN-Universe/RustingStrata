@@ -857,11 +857,15 @@ fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
 mod pascal;
 
 impl<'a> GpuModel<'a> {
-    /// Open the explicit single-device RS05 Bonsai profile. The ordinary backend is never tried.
+    /// Open the explicit single-device RS05/RS06 Bonsai profile. The ordinary backend is never tried.
     pub fn load_pascal(m: &'a Model<'a>, device: usize, ctx: usize, chunk: usize, vram_margin: usize) -> anyhow::Result<Self> {
         pascal::check_bonsai(m, ctx, chunk)?;
         let gpu = Box::new(crate::cuda::Gpu::new_pascal(device)?);
+        let (free0, total0) = gpu.mem_info()?;
+        pascal::check_vram_budget(free0, total0, vram_margin.saturating_add(pascal::kv_bytes(m, ctx)), ctx, "pre-load")?;
         let mut model = Self::load(m, gpu, ctx, chunk, vram_margin, 0)?;
+        let (free, total) = model.gpu.mem_info()?;
+        pascal::check_vram_budget(free, total, vram_margin, ctx, "loaded")?;
         model.short = 1;
         Ok(model)
     }

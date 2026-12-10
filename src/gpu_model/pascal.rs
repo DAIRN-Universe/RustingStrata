@@ -2,11 +2,11 @@ use super::{GpuModel, LayerKind, Mixer, Model};
 use anyhow::{Context, ensure};
 
 pub(super) fn check_bonsai(m: &Model<'_>, ctx: usize, chunk: usize) -> anyhow::Result<()> {
-    ensure!(ctx <= 256 && (4..=32.min(ctx)).contains(&chunk) && chunk.is_multiple_of(4),
-        "experimental Bonsai CUDA requires context <=256 and a chunk divisible by 4 in 4..=min(32, context)");
+    ensure!((4..=4096).contains(&ctx) && (4..=32.min(ctx)).contains(&chunk) && chunk.is_multiple_of(4),
+        "experimental Bonsai CUDA requires context in 4..=4096 and a chunk divisible by 4 in 4..=min(32, context)");
     let c = &m.cfg;
     let g = m.w.g;
-    ensure!(c.arch == "qwen35" && g.meta.get("general.name").and_then(|v| v.as_str()) == Some("Ternary-Bonsai-2-2B")
+    ensure!(c.arch == "qwen35"
         && (c.n_layer, c.n_embd, c.n_ff, c.n_vocab) == (24, 2048, 6144, 248320)
         && (c.n_head, c.n_head_kv, c.head_dim, c.n_rot) == (8, 2, 256, 64)
         && c.rope_base == 10_000_000.0 && c.eps == 1e-6 && c.mrope_sections == Some([11, 11, 10, 0])
@@ -32,9 +32,20 @@ pub(super) fn check_bonsai(m: &Model<'_>, ctx: usize, chunk: usize) -> anyhow::R
         "experimental Bonsai CUDA does not support CPU experts, host/growing/windowed KV or speculative snapshots");
 
     check_inventory(g)?;
-    let (path, _) = g.file_of(&g.tensors["token_embd.weight"]);
-    ensure!(std::fs::metadata(path)?.len() == 546_689_504,
-        "experimental Bonsai CUDA requires the RS05-A GGUF size (546689504 bytes)");
+    Ok(())
+}
+
+/// FP16 K/V cache bytes required by the attention layers for `ctx` tokens.
+pub(super) fn kv_bytes(m: &Model<'_>, ctx: usize) -> usize {
+    let attn_layers = m.cfg.layers.iter().filter(|&&k| k == LayerKind::Attn).count();
+    attn_layers * 2 * m.cfg.n_head_kv * m.cfg.head_dim * std::mem::size_of::<u16>() * ctx
+}
+
+/// Verify that free VRAM stays at or above `required_free` bytes.
+pub(super) fn check_vram_budget(free: usize, total: usize, required_free: usize, ctx: usize, phase: &str) -> anyhow::Result<()> {
+    ensure!(free >= required_free,
+        "Pascal VRAM budget exceeded ({phase}, ctx {ctx}): {} MiB free < {} MiB required (total {} MiB)",
+        free >> 20, required_free >> 20, total >> 20);
     Ok(())
 }
 
@@ -206,7 +217,7 @@ mod tests {
         let output = std::env::var("RS05_B_LOGITS").context("set RS05_B_LOGITS to a new output file")?;
         let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
         let model = Model::load(&gguf)?;
-        assert!(check_bonsai(&model, 257, 32).is_err());
+        assert!(check_bonsai(&model, 4097, 32).is_err());
         assert!(check_bonsai(&model, 256, 33).is_err());
         assert!(check_bonsai(&model, 256, 17).is_err());
         let mut gpu = GpuModel::load_pascal(&model, 0, 256, 32, 256 << 20)?;
@@ -260,6 +271,257 @@ mod tests {
         compare("alternate boundaries then decode", &gpu.step(decode[0])?, &logits[1], 0.005, 0.1)?;
         check_q2(&model, &*gpu.gpu)?;
 
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct SyntheticOpts<'a> {
+        arch: &'a str,
+        name: &'a str,
+        extra_note: Option<&'a str>,
+        head_dim: u32,
+        skip_tensor: Option<&'a str>,
+        bad_shape_tensor: Option<&'a str>,
+        bad_type_tensor: Option<&'a str>,
+    }
+
+    impl<'a> Default for SyntheticOpts<'a> {
+        fn default() -> Self {
+            Self {
+                arch: "qwen35",
+                name: "Ternary-Bonsai-2-2B",
+                extra_note: None,
+                head_dim: 256,
+                skip_tensor: None,
+                bad_shape_tensor: None,
+                bad_type_tensor: None,
+            }
+        }
+    }
+
+    fn write_synthetic_bonsai_gguf(path: &std::path::Path, opts: &SyntheticOpts<'_>) -> anyhow::Result<()> {
+        fn push_str(b: &mut Vec<u8>, s: &str) {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        }
+        fn kv_str(b: &mut Vec<u8>, k: &str, v: &str) {
+            push_str(b, k);
+            b.extend_from_slice(&8u32.to_le_bytes());
+            push_str(b, v);
+        }
+        fn kv_u32(b: &mut Vec<u8>, k: &str, v: u32) {
+            push_str(b, k);
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        fn kv_f32(b: &mut Vec<u8>, k: &str, v: f32) {
+            push_str(b, k);
+            b.extend_from_slice(&6u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        fn kv_bool(b: &mut Vec<u8>, k: &str, v: bool) {
+            push_str(b, k);
+            b.extend_from_slice(&7u32.to_le_bytes());
+            b.push(u8::from(v));
+        }
+        fn kv_arr_u32(b: &mut Vec<u8>, k: &str, vals: &[u32]) {
+            push_str(b, k);
+            b.extend_from_slice(&9u32.to_le_bytes());
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals { b.extend_from_slice(&v.to_le_bytes()); }
+        }
+        fn kv_arr_i32(b: &mut Vec<u8>, k: &str, vals: &[i32]) {
+            push_str(b, k);
+            b.extend_from_slice(&9u32.to_le_bytes());
+            b.extend_from_slice(&5u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals { b.extend_from_slice(&v.to_le_bytes()); }
+        }
+        fn kv_arr_str(b: &mut Vec<u8>, k: &str, vals: &[&str]) {
+            push_str(b, k);
+            b.extend_from_slice(&9u32.to_le_bytes());
+            b.extend_from_slice(&8u32.to_le_bytes());
+            b.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            for &v in vals { push_str(b, v); }
+        }
+
+        let mut tensors: Vec<(String, Vec<u64>, u32)> = Vec::new();
+        let mut push_t = |name: String, dims: &[u64], ty: u32| {
+            if opts.skip_tensor == Some(name.as_str()) { return; }
+            let dims = if opts.bad_shape_tensor == Some(name.as_str()) { vec![1024] } else { dims.to_vec() };
+            let ty = if opts.bad_type_tensor == Some(name.as_str()) { if ty == 0 { 42 } else { 0 } } else { ty };
+            tensors.push((name, dims, ty));
+        };
+        push_t("token_embd.weight".into(), &[2048, 248320], 42);
+        push_t("output_norm.weight".into(), &[2048], 0);
+        let mut rotated = Vec::new();
+        for il in 0..24 {
+            for (name, dims) in [
+                ("ffn_gate.weight", [2048u64, 6144]),
+                ("ffn_up.weight", [2048, 6144]),
+                ("ffn_down.weight", [6144, 2048]),
+            ] {
+                let full = format!("blk.{il}.{name}");
+                rotated.push(full.clone());
+                push_t(full, &dims, 42);
+            }
+            for name in ["attn_norm.weight", "post_attention_norm.weight"] {
+                push_t(format!("blk.{il}.{name}"), &[2048], 0);
+            }
+            if il % 4 == 3 {
+                for (name, out) in [
+                    ("attn_q.weight", 4096u64), ("attn_k.weight", 512),
+                    ("attn_v.weight", 512), ("attn_output.weight", 2048),
+                ] {
+                    let full = format!("blk.{il}.{name}");
+                    rotated.push(full.clone());
+                    push_t(full, &[2048, out], 42);
+                }
+                for name in ["attn_q_norm.weight", "attn_k_norm.weight"] {
+                    push_t(format!("blk.{il}.{name}"), &[256], 0);
+                }
+            } else {
+                for (name, out) in [("attn_qkv.weight", 6144u64), ("attn_gate.weight", 2048), ("ssm_out.weight", 2048)] {
+                    let full = format!("blk.{il}.{name}");
+                    rotated.push(full.clone());
+                    push_t(full, &[2048, out], 42);
+                }
+                for name in ["ssm_alpha.weight", "ssm_beta.weight"] {
+                    push_t(format!("blk.{il}.{name}"), &[2048, 16], 0);
+                }
+                for name in ["ssm_a", "ssm_dt.bias"] {
+                    push_t(format!("blk.{il}.{name}"), &[16], 0);
+                }
+                push_t(format!("blk.{il}.ssm_norm.weight"), &[128], 0);
+                push_t(format!("blk.{il}.ssm_conv1d.weight"), &[4, 6144], 0);
+            }
+        }
+
+        let arch = opts.arch;
+        let rot_refs: Vec<&str> = rotated.iter().map(String::as_str).collect();
+        let sign_vals = vec![1i32; 512 + 2048 + 4096 + 6144];
+        let mut kvs = Vec::new();
+        let mut nkv = 0u64;
+        macro_rules! add_kv {
+            ($f:ident, $k:expr, $v:expr) => {{ $f(&mut kvs, $k, $v); nkv += 1; }};
+        }
+        add_kv!(kv_str, "general.architecture", arch);
+        add_kv!(kv_str, "general.name", opts.name);
+        if let Some(note) = opts.extra_note {
+            add_kv!(kv_str, "general.description", note);
+        }
+        add_kv!(kv_u32, &format!("{arch}.block_count"), 24);
+        add_kv!(kv_u32, &format!("{arch}.embedding_length"), 2048);
+        add_kv!(kv_u32, &format!("{arch}.feed_forward_length"), 6144);
+        add_kv!(kv_u32, &format!("{arch}.attention.head_count"), 8);
+        add_kv!(kv_u32, &format!("{arch}.attention.head_count_kv"), 2);
+        add_kv!(kv_u32, &format!("{arch}.attention.key_length"), opts.head_dim);
+        add_kv!(kv_u32, &format!("{arch}.rope.dimension_count"), 64);
+        add_kv!(kv_f32, &format!("{arch}.rope.freq_base"), 10_000_000.0);
+        add_kv!(kv_f32, &format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-6);
+        add_kv!(kv_arr_u32, &format!("{arch}.rope.dimension_sections"), &[11, 11, 10, 0]);
+        add_kv!(kv_u32, &format!("{arch}.ssm.group_count"), 16);
+        add_kv!(kv_u32, &format!("{arch}.ssm.time_step_rank"), 16);
+        add_kv!(kv_u32, &format!("{arch}.ssm.state_size"), 128);
+        add_kv!(kv_u32, &format!("{arch}.ssm.inner_size"), 2048);
+        add_kv!(kv_u32, &format!("{arch}.ssm.conv_kernel"), 4);
+        add_kv!(kv_u32, "prism.hadamard.version", 2);
+        add_kv!(kv_bool, "prism.hadamard.tied_output", true);
+        add_kv!(kv_str, "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard");
+        add_kv!(kv_str, "prism.hadamard.axis", "input-last-dimension");
+        add_kv!(kv_u32, "prism.hadamard.block_size", 512);
+        add_kv!(kv_arr_str, "prism.hadamard.inverse_weight_names", &["token_embd.weight"]);
+        add_kv!(kv_arr_str, "prism.hadamard.weight_names", &rot_refs);
+        add_kv!(kv_str, "prism.hadamard.sign_mode", "explicit");
+        add_kv!(kv_arr_u32, "prism.hadamard.sign_widths", &[512, 2048, 4096, 6144]);
+        add_kv!(kv_arr_i32, "prism.hadamard.sign_values", &sign_vals);
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&nkv.to_le_bytes());
+        buf.extend_from_slice(&kvs);
+        for (name, dims, ty) in &tensors {
+            push_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims { buf.extend_from_slice(&d.to_le_bytes()); }
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let data_offset = buf.len().next_multiple_of(32);
+        buf.resize(data_offset, 0);
+        let mut f = std::fs::File::create(path)?;
+        f.write_all(&buf)?;
+        // Sparse backing so all 320 tensors fit within the mapped data region without writing 167 MB.
+        f.set_len((data_offset + 2048 * 248320 / 256 * 84) as u64)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs06_a_allows_compatible_profile_with_other_name_and_size() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs06_a_ok_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("renamed-bonsai.gguf");
+        let opts = SyntheticOpts {
+            name: "Renamed-Custom-Bonsai",
+            extra_note: Some("harmless metadata changing file size"),
+            ..Default::default()
+        };
+        write_synthetic_bonsai_gguf(&path, &opts)?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        check_bonsai(&model, 256, 32)?;
+        drop(model);
+        drop(gguf);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rs06_a_rejects_incompatible_arch_geometry_and_tensors() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs06_a_err_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let cases = [
+            ("bad_arch.gguf", SyntheticOpts { arch: "qwen3", ..Default::default() }),
+            ("bad_geom.gguf", SyntheticOpts { head_dim: 128, ..Default::default() }),
+            ("missing_tensor.gguf", SyntheticOpts { skip_tensor: Some("blk.0.attn_norm.weight"), ..Default::default() }),
+            ("bad_shape.gguf", SyntheticOpts { bad_shape_tensor: Some("blk.0.attn_norm.weight"), ..Default::default() }),
+            ("bad_type.gguf", SyntheticOpts { bad_type_tensor: Some("blk.3.attn_q.weight"), ..Default::default() }),
+        ];
+        for (file, opts) in cases {
+            let path = dir.join(file);
+            write_synthetic_bonsai_gguf(&path, &opts)?;
+            let gguf = crate::gguf::Gguf::open(&path)?;
+            let model = Model::load(&gguf)?;
+            assert!(check_bonsai(&model, 256, 32).is_err(), "{file} should be rejected");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rs06_b_allows_ctx_512_to_4096_and_checks_vram_budget() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs06_b_ctx_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("bonsai-ctx.gguf");
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts::default())?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        for ctx in [256usize, 512, 1024, 2048, 4096] {
+            check_bonsai(&model, ctx, 32)?;
+        }
+        assert!(check_bonsai(&model, 0, 32).is_err());
+        assert!(check_bonsai(&model, 3, 4).is_err());
+        assert!(check_bonsai(&model, 4097, 32).is_err());
+        assert_eq!(super::kv_bytes(&model, 256), 3 << 20);
+        assert_eq!(super::kv_bytes(&model, 4096), 48 << 20);
+        super::check_vram_budget(600 << 20, 2048 << 20, 256 << 20, 4096, "test")?;
+        assert!(super::check_vram_budget(200 << 20, 2048 << 20, 256 << 20, 4096, "test").is_err());
+        drop(model);
+        drop(gguf);
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }
