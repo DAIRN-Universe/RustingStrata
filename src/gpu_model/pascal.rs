@@ -1,44 +1,74 @@
 use super::{GpuModel, LayerKind, Mixer, Model};
 use anyhow::{Context, ensure};
+use crate::cuda::{PASCAL_MAX_CHUNK, PASCAL_MAX_CONTEXT, check_pascal_decode_geometry, check_pascal_q2_width};
+use crate::quant::GgmlType;
 
-pub(super) fn check_bonsai(m: &Model<'_>, ctx: usize, chunk: usize) -> anyhow::Result<()> {
-    ensure!((4..=4096).contains(&ctx) && (4..=32.min(ctx)).contains(&chunk) && chunk.is_multiple_of(4),
-        "experimental Bonsai CUDA requires context in 4..=4096 and a chunk divisible by 4 in 4..=min(32, context)");
+/// Check the complete model path before opening CUDA or allocating model buffers.
+pub(super) fn check_model(m: &Model<'_>, ctx: usize, chunk: usize) -> anyhow::Result<usize> {
+    ensure!((4..=PASCAL_MAX_CONTEXT).contains(&ctx)
+        && (4..=PASCAL_MAX_CHUNK.min(ctx)).contains(&chunk) && chunk.is_multiple_of(4),
+        "experimental Pascal CUDA requires context in 4..={PASCAL_MAX_CONTEXT} and a chunk divisible by 4 in 4..=min({PASCAL_MAX_CHUNK}, context)");
     let c = &m.cfg;
     let g = m.w.g;
-    ensure!(c.arch == "qwen35"
-        && (c.n_layer, c.n_embd, c.n_ff, c.n_vocab) == (24, 2048, 6144, 248320)
-        && (c.n_head, c.n_head_kv, c.head_dim, c.n_rot) == (8, 2, 256, 64)
-        && c.rope_base == 10_000_000.0 && c.eps == 1e-6 && c.mrope_sections == Some([11, 11, 10, 0])
-        && c.q_gate && !c.k_interleave
-        && (c.ssm_n_group, c.ssm_dt_rank, c.ssm_d_state, c.ssm_dv(), c.ssm_conv) == (16, 16, 128, 128, 4)
-        && c.ssm_d_inner == 2048
-        && c.hadamard.as_ref().is_some_and(|h| h.dense && h.block == 512)
-        && g.meta.get("prism.hadamard.version").and_then(|v| v.as_u64()) == Some(2)
-        && g.meta.get("prism.hadamard.sign_mode").and_then(|v| v.as_str()) == Some("explicit"),
-        "experimental Bonsai CUDA requires the RS05-A dense qwen35 Q2_0 profile");
-    ensure!(!c.is_moe() && c.n_expert == 0 && c.hc_n == 0 && c.mhc_streams == 0 && c.n_embd_ple == 0
+    ensure!(!c.is_moe() && c.n_expert == 0, "MoE is unsupported on experimental Pascal CUDA");
+    ensure!(c.hc_n == 0 && c.mhc_streams == 0 && c.n_embd_ple == 0
         && c.idx_top_k == 0 && !c.attn_sinks && c.n_swa == 0 && !c.swa.iter().any(|&s| s)
-        && c.rope_layer.iter().all(|&r| r) && c.phys_layer.iter().copied().eq(0..24)
-        && c.layers.iter().copied().eq((0..24).map(|i| if i % 4 == 3 { LayerKind::Attn } else { LayerKind::Delta }))
         && c.n_nextn == 0 && c.eagle3.is_none() && c.dflash.is_none() && m.draft_model.is_none() && m.loras.is_empty()
         && m.w.aux_g.is_none() && m.w.built.is_empty(),
-        "experimental Bonsai CUDA requires the original layer schedule, with no adapters, attention extensions or draft");
+        "experimental Pascal CUDA does not support attention extensions, adapters or drafts");
+    check_pascal_decode_geometry(c.n_head, c.n_head_kv, c.head_dim)?;
+    if let Some(value_dim) = g.meta.get(&format!("{}.attention.value_length", c.arch)) {
+        ensure!(value_dim.as_u64() == Some(c.head_dim as u64),
+            "experimental Pascal CUDA requires equal key and value head widths");
+    }
+    ensure!(c.q_gate && c.rope_layer.iter().all(|&r| r) && c.n_rot > 0
+        && c.n_rot <= c.head_dim && c.n_rot.is_multiple_of(2)
+        && c.rope_base.is_finite() && c.rope_base > 0.0,
+        "experimental Pascal CUDA requires gated attention and valid text RoPE on every attention layer");
     ensure!(!g.moe.prefill_cpu && g.moe.cpu_frac.is_none() && g.moe.host_share == 0
-        && !g.moe.no_fused && !(0..24).any(crate::host_attn::on_host)
+        && !g.moe.no_fused && !c.phys_layer.iter().copied().any(crate::host_attn::on_host)
         && std::env::var_os("STRATA_SPEC_SNAP").is_none()
         && ["STRATA_KV_GROW_MOE", "STRATA_KV_WINDOW"].into_iter()
             .all(|key| !std::env::var_os(key).is_some_and(|v| v != "0")),
-        "experimental Bonsai CUDA does not support CPU experts, host/growing/windowed KV or speculative snapshots");
+        "experimental Pascal CUDA does not support CPU experts, host/growing/windowed KV or speculative snapshots");
 
-    check_inventory(g)?;
-    Ok(())
+    check_dense_model(m)
+}
+
+fn check_dense_model(m: &Model<'_>) -> anyhow::Result<usize> {
+    let c = &m.cfg;
+    let g = m.w.g;
+    ensure!(c.arch == "qwen35", "experimental Pascal CUDA supports the dense qwen35 execution path");
+    ensure!(c.layers.len() == c.n_layer && c.layers.contains(&LayerKind::Attn)
+        && c.phys_layer.iter().copied().eq(0..c.n_layer),
+        "experimental Pascal CUDA requires a non-looped dense model with attention layers");
+    ensure!(c.eps.is_finite() && c.eps > 0.0, "invalid Pascal RMSNorm epsilon");
+
+    let ssm = (c.ssm_n_group, c.ssm_dt_rank, c.ssm_d_state, c.ssm_d_inner, c.ssm_conv);
+    ensure!((ssm == (16, 16, 128, 2048, 4) && !c.k_interleave)
+        || (ssm == (0, 0, 0, 0, 0) && !c.layers.contains(&LayerKind::Delta)),
+        "unvalidated Pascal DeltaNet geometry or convolution");
+    ensure!(c.hadamard.as_ref().is_some_and(|h| h.dense && h.block == 512)
+        && g.meta.get("prism.hadamard.version").and_then(|v| v.as_u64()) == Some(2)
+        && g.meta.get("prism.hadamard.sign_mode").and_then(|v| v.as_str()) == Some("explicit"),
+        "experimental Pascal CUDA requires tied dense Hadamard v2 with explicit signs and 512-wide blocks");
+    super::check_gpu_dense_hadamard_widths(c)?;
+    for width in [c.n_embd, c.n_ff] {
+        // These widths feed both Hadamard and the Q2_0 GEMV/GEMM paths.
+        ensure!(width > 0 && width.is_multiple_of(512),
+            "Pascal dense projection width {width} must be a nonzero multiple of 512");
+        check_pascal_q2_width(width)?;
+    }
+    ensure!(c.n_vocab > 0 && c.n_vocab <= i32::MAX as usize / PASCAL_MAX_CHUNK,
+        "Pascal vocabulary exceeds the CUDA logits buffer indexing range");
+
+    check_dense_inventory(m)
 }
 
 /// FP16 K/V cache bytes required by the attention layers for `ctx` tokens.
 pub(super) fn kv_bytes(m: &Model<'_>, ctx: usize) -> usize {
     let attn_layers = m.cfg.layers.iter().filter(|&&k| k == LayerKind::Attn).count();
-    attn_layers * 2 * m.cfg.n_head_kv * m.cfg.head_dim * std::mem::size_of::<u16>() * ctx
+    attn_layers.saturating_mul(2 * m.cfg.n_head_kv * m.cfg.head_dim * std::mem::size_of::<u16>() * ctx)
 }
 
 /// Verify that free VRAM stays at or above `required_free` bytes.
@@ -49,11 +79,17 @@ pub(super) fn check_vram_budget(free: usize, total: usize, required_free: usize,
     Ok(())
 }
 
+fn check_kv_end(pos: usize, tokens: usize, ctx: usize, dropped: usize) -> anyhow::Result<usize> {
+    let end = pos.checked_add(tokens).context("Pascal KV position overflow")?;
+    ensure!(tokens > 0 && end <= ctx && dropped == 0,
+        "Pascal requires a nonempty, linear KV range within the context");
+    Ok(end)
+}
+
 /// Validate the whole range before the first layer can write K/V or update recurrent state.
 pub(super) fn check_kv(model: &GpuModel<'_>, tokens: usize) -> anyhow::Result<()> {
-    let end = model.pos.checked_add(tokens).context("Pascal KV position overflow")?;
-    ensure!(tokens > 0 && end <= model.ctx && model.kv_drop.get(model.cur).is_none_or(|&drop| drop == 0),
-        "Pascal requires a nonempty, linear KV range within the context");
+    let dropped = model.kv_drop.get(model.cur).copied().unwrap_or(0);
+    let end = check_kv_end(model.pos, tokens, model.ctx, dropped)?;
     let bytes = end * model.m.cfg.n_head_kv * model.m.cfg.head_dim * std::mem::size_of::<u16>();
     for layer in &model.layers {
         if let Mixer::Attn { kc, vc, .. } = &layer.mixer {
@@ -64,45 +100,71 @@ pub(super) fn check_kv(model: &GpuModel<'_>, tokens: usize) -> anyhow::Result<()
     Ok(())
 }
 
-fn check_inventory(g: &crate::gguf::Gguf) -> anyhow::Result<()> {
-    ensure!(g.tensors.len() == 320, "experimental Bonsai CUDA requires exactly 320 tensors");
-    let check = |name: &str, ty: u32, dims: &[u64]| -> anyhow::Result<()> {
-        let t = g.tensors.get(name).with_context(|| format!("missing Bonsai tensor {name}"))?;
-        ensure!(t.ty == ty && t.dims == dims && t.file == 0,
-            "Bonsai tensor {name}: expected type {ty}, dimensions {dims:?}, file 0");
+pub(super) fn recurrent_bytes(m: &Model<'_>) -> usize {
+    let c = &m.cfg;
+    let layers = c.layers.iter().filter(|&&k| k == LayerKind::Delta).count();
+    let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
+    let fifo = c.ssm_conv.saturating_sub(1) * channels;
+    let state = c.ssm_d_inner * c.ssm_d_state;
+    layers.saturating_mul((fifo + state) * std::mem::size_of::<f32>())
+}
+
+/// Match each tensor consumed by the dense forward. Unknown tensors can select unvalidated paths.
+fn check_dense_inventory(m: &Model<'_>) -> anyhow::Result<usize> {
+    let g = m.w.g;
+    let c = &m.cfg;
+    let (hd, embed, ff) = (c.head_dim as u64, c.n_embd as u64, c.n_ff as u64);
+    let (q, kv) = (c.n_head as u64 * hd, c.n_head_kv as u64 * hd);
+    let (inner, nk, nv, state) = (c.ssm_d_inner as u64, c.ssm_n_group as u64, c.ssm_dt_rank as u64, c.ssm_d_state as u64);
+    let channels = inner + 2 * nk * state;
+    let mut consumed = 0;
+    let mut bytes = 0usize;
+    let mut check = |name: &str, ty: GgmlType, dims: &[u64]| -> anyhow::Result<()> {
+        let t = g.tensors.get(name).with_context(|| format!("missing Pascal tensor {name}"))?;
+        ensure!(GgmlType::from_u32(t.ty).ok() == Some(ty) && t.dims == dims && t.file == 0,
+            "Pascal tensor {name}: expected {}, dimensions {dims:?}, file 0", ty.name());
+        // With a single file and known types, the GGUF reader has already checked each byte range.
+        let size = ty.row_bytes(dims[0]).checked_mul(dims.get(1).copied().unwrap_or(1) as usize)
+            .context("Pascal tensor byte count overflow")?;
+        bytes = bytes.checked_add(size).context("Pascal weight byte count overflow")?;
+        consumed += 1;
         Ok(())
     };
-    check("token_embd.weight", 42, &[2048, 248320])?;
-    check("output_norm.weight", 0, &[2048])?;
-    for il in 0..24 {
-        let layer = |name, ty, dims: &[u64]| check(&format!("blk.{il}.{name}"), ty, dims);
+    use GgmlType::{F32, Q2_0};
+    check("token_embd.weight", Q2_0, &[embed, c.n_vocab as u64])?;
+    check("output_norm.weight", F32, &[embed])?;
+    for (il, kind) in c.layers.iter().enumerate() {
+        let mut layer = |name, ty, dims: &[u64]| check(&format!("blk.{il}.{name}"), ty, dims);
         for (name, dims) in [
-            ("ffn_gate.weight", [2048, 6144]), ("ffn_up.weight", [2048, 6144]),
-            ("ffn_down.weight", [6144, 2048]),
-        ] { layer(name, 42, &dims)?; }
-        for name in ["attn_norm.weight", "post_attention_norm.weight"] { layer(name, 0, &[2048])?; }
-        if il % 4 == 3 {
-            for (name, out) in [("attn_q.weight", 4096), ("attn_k.weight", 512),
-                ("attn_v.weight", 512), ("attn_output.weight", 2048)] {
-                layer(name, 42, &[2048, out])?;
+            ("ffn_gate.weight", [embed, ff]), ("ffn_up.weight", [embed, ff]),
+            ("ffn_down.weight", [ff, embed]),
+        ] { layer(name, Q2_0, &dims)?; }
+        for name in ["attn_norm.weight", "post_attention_norm.weight"] { layer(name, F32, &[embed])?; }
+        match kind {
+            LayerKind::Attn => {
+                layer("attn_q.weight", Q2_0, &[embed, 2 * q])?;
+                for name in ["attn_k.weight", "attn_v.weight"] { layer(name, Q2_0, &[embed, kv])?; }
+                layer("attn_output.weight", Q2_0, &[q, embed])?;
+                for name in ["attn_q_norm.weight", "attn_k_norm.weight"] { layer(name, F32, &[hd])?; }
             }
-            for name in ["attn_q_norm.weight", "attn_k_norm.weight"] { layer(name, 0, &[256])?; }
-        } else {
-            for (name, out) in [("attn_qkv.weight", 6144), ("attn_gate.weight", 2048), ("ssm_out.weight", 2048)] {
-                layer(name, 42, &[2048, out])?;
+            LayerKind::Delta => {
+                layer("attn_qkv.weight", Q2_0, &[embed, channels])?;
+                layer("attn_gate.weight", Q2_0, &[embed, inner])?;
+                layer("ssm_out.weight", Q2_0, &[inner, embed])?;
+                for name in ["ssm_alpha.weight", "ssm_beta.weight"] { layer(name, F32, &[embed, nv])?; }
+                for name in ["ssm_a", "ssm_dt.bias"] { layer(name, F32, &[nv])?; }
+                layer("ssm_norm.weight", F32, &[state])?;
+                layer("ssm_conv1d.weight", F32, &[c.ssm_conv as u64, channels])?;
             }
-            for name in ["ssm_alpha.weight", "ssm_beta.weight"] { layer(name, 0, &[2048, 16])?; }
-            for name in ["ssm_a", "ssm_dt.bias"] { layer(name, 0, &[16])?; }
-            layer("ssm_norm.weight", 0, &[128])?;
-            layer("ssm_conv1d.weight", 0, &[4, 6144])?;
         }
     }
-    Ok(())
+    ensure!(consumed == g.tensors.len(), "unsupported tensors outside the Pascal dense execution path");
+    Ok(bytes)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{check_bonsai, Model};
+    use super::{check_model, GgmlType, Model};
     use super::super::{GpuModel, Mixer};
     use anyhow::{Context, ensure};
     use crate::backend::Backend;
@@ -217,9 +279,9 @@ mod tests {
         let output = std::env::var("RS05_B_LOGITS").context("set RS05_B_LOGITS to a new output file")?;
         let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
         let model = Model::load(&gguf)?;
-        assert!(check_bonsai(&model, 4097, 32).is_err());
-        assert!(check_bonsai(&model, 256, 33).is_err());
-        assert!(check_bonsai(&model, 256, 17).is_err());
+        assert!(check_model(&model, 4097, 32).is_err());
+        assert!(check_model(&model, 256, 33).is_err());
+        assert!(check_model(&model, 256, 17).is_err());
         let mut gpu = GpuModel::load_pascal(&model, 0, 256, 32, 256 << 20)?;
         let memory = |gpu: &GpuModel<'_>, phase| -> anyhow::Result<()> {
             gpu.gpu.sync()?;
@@ -279,7 +341,13 @@ mod tests {
         arch: &'a str,
         name: &'a str,
         extra_note: Option<&'a str>,
+        layers: u32,
+        attention_only: bool,
+        embed: u32,
+        ff: u32,
+        vocab: u32,
         head_dim: u32,
+        value_dim: Option<u32>,
         skip_tensor: Option<&'a str>,
         bad_shape_tensor: Option<&'a str>,
         bad_type_tensor: Option<&'a str>,
@@ -291,7 +359,13 @@ mod tests {
                 arch: "qwen35",
                 name: "Ternary-Bonsai-2-2B",
                 extra_note: None,
+                layers: 24,
+                attention_only: false,
+                embed: 2048,
+                ff: 6144,
+                vocab: 248320,
                 head_dim: 256,
+                value_dim: None,
                 skip_tensor: None,
                 bad_shape_tensor: None,
                 bad_type_tensor: None,
@@ -353,42 +427,47 @@ mod tests {
             let ty = if opts.bad_type_tensor == Some(name.as_str()) { if ty == 0 { 42 } else { 0 } } else { ty };
             tensors.push((name, dims, ty));
         };
-        push_t("token_embd.weight".into(), &[2048, 248320], 42);
-        push_t("output_norm.weight".into(), &[2048], 0);
+        let (embed, ff, hd) = (u64::from(opts.embed), u64::from(opts.ff), u64::from(opts.head_dim));
+        let (q, kv) = (8 * hd, 2 * hd);
+        push_t("token_embd.weight".into(), &[embed, u64::from(opts.vocab)], 42);
+        push_t("output_norm.weight".into(), &[embed], 0);
         let mut rotated = Vec::new();
-        for il in 0..24 {
+        for il in 0..opts.layers {
             for (name, dims) in [
-                ("ffn_gate.weight", [2048u64, 6144]),
-                ("ffn_up.weight", [2048, 6144]),
-                ("ffn_down.weight", [6144, 2048]),
+                ("ffn_gate.weight", [embed, ff]),
+                ("ffn_up.weight", [embed, ff]),
+                ("ffn_down.weight", [ff, embed]),
             ] {
                 let full = format!("blk.{il}.{name}");
                 rotated.push(full.clone());
                 push_t(full, &dims, 42);
             }
             for name in ["attn_norm.weight", "post_attention_norm.weight"] {
-                push_t(format!("blk.{il}.{name}"), &[2048], 0);
+                push_t(format!("blk.{il}.{name}"), &[embed], 0);
             }
-            if il % 4 == 3 {
-                for (name, out) in [
-                    ("attn_q.weight", 4096u64), ("attn_k.weight", 512),
-                    ("attn_v.weight", 512), ("attn_output.weight", 2048),
+            if opts.attention_only || il % 4 == 3 {
+                for (name, dims) in [
+                    ("attn_q.weight", [embed, 2 * q]), ("attn_k.weight", [embed, kv]),
+                    ("attn_v.weight", [embed, kv]), ("attn_output.weight", [q, embed]),
                 ] {
                     let full = format!("blk.{il}.{name}");
                     rotated.push(full.clone());
-                    push_t(full, &[2048, out], 42);
+                    push_t(full, &dims, 42);
                 }
                 for name in ["attn_q_norm.weight", "attn_k_norm.weight"] {
-                    push_t(format!("blk.{il}.{name}"), &[256], 0);
+                    push_t(format!("blk.{il}.{name}"), &[hd], 0);
                 }
             } else {
-                for (name, out) in [("attn_qkv.weight", 6144u64), ("attn_gate.weight", 2048), ("ssm_out.weight", 2048)] {
+                for (name, dims) in [
+                    ("attn_qkv.weight", [embed, 6144]), ("attn_gate.weight", [embed, 2048]),
+                    ("ssm_out.weight", [2048, embed]),
+                ] {
                     let full = format!("blk.{il}.{name}");
                     rotated.push(full.clone());
-                    push_t(full, &[2048, out], 42);
+                    push_t(full, &dims, 42);
                 }
                 for name in ["ssm_alpha.weight", "ssm_beta.weight"] {
-                    push_t(format!("blk.{il}.{name}"), &[2048, 16], 0);
+                    push_t(format!("blk.{il}.{name}"), &[embed, 16], 0);
                 }
                 for name in ["ssm_a", "ssm_dt.bias"] {
                     push_t(format!("blk.{il}.{name}"), &[16], 0);
@@ -400,7 +479,10 @@ mod tests {
 
         let arch = opts.arch;
         let rot_refs: Vec<&str> = rotated.iter().map(String::as_str).collect();
-        let sign_vals = vec![1i32; 512 + 2048 + 4096 + 6144];
+        let mut widths = vec![opts.embed, opts.ff, q as u32, 2048];
+        widths.sort_unstable();
+        widths.dedup();
+        let sign_vals = vec![1i32; widths.iter().map(|&w| w as usize).sum()];
         let mut kvs = Vec::new();
         let mut nkv = 0u64;
         macro_rules! add_kv {
@@ -411,21 +493,28 @@ mod tests {
         if let Some(note) = opts.extra_note {
             add_kv!(kv_str, "general.description", note);
         }
-        add_kv!(kv_u32, &format!("{arch}.block_count"), 24);
-        add_kv!(kv_u32, &format!("{arch}.embedding_length"), 2048);
-        add_kv!(kv_u32, &format!("{arch}.feed_forward_length"), 6144);
+        add_kv!(kv_u32, &format!("{arch}.block_count"), opts.layers);
+        add_kv!(kv_u32, &format!("{arch}.embedding_length"), opts.embed);
+        add_kv!(kv_u32, &format!("{arch}.feed_forward_length"), opts.ff);
         add_kv!(kv_u32, &format!("{arch}.attention.head_count"), 8);
         add_kv!(kv_u32, &format!("{arch}.attention.head_count_kv"), 2);
         add_kv!(kv_u32, &format!("{arch}.attention.key_length"), opts.head_dim);
+        if let Some(value_dim) = opts.value_dim {
+            add_kv!(kv_u32, &format!("{arch}.attention.value_length"), value_dim);
+        }
         add_kv!(kv_u32, &format!("{arch}.rope.dimension_count"), 64);
         add_kv!(kv_f32, &format!("{arch}.rope.freq_base"), 10_000_000.0);
         add_kv!(kv_f32, &format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-6);
         add_kv!(kv_arr_u32, &format!("{arch}.rope.dimension_sections"), &[11, 11, 10, 0]);
-        add_kv!(kv_u32, &format!("{arch}.ssm.group_count"), 16);
-        add_kv!(kv_u32, &format!("{arch}.ssm.time_step_rank"), 16);
-        add_kv!(kv_u32, &format!("{arch}.ssm.state_size"), 128);
-        add_kv!(kv_u32, &format!("{arch}.ssm.inner_size"), 2048);
-        add_kv!(kv_u32, &format!("{arch}.ssm.conv_kernel"), 4);
+        if opts.attention_only {
+            add_kv!(kv_u32, &format!("{arch}.full_attention_interval"), 1);
+        } else {
+            add_kv!(kv_u32, &format!("{arch}.ssm.group_count"), 16);
+            add_kv!(kv_u32, &format!("{arch}.ssm.time_step_rank"), 16);
+            add_kv!(kv_u32, &format!("{arch}.ssm.state_size"), 128);
+            add_kv!(kv_u32, &format!("{arch}.ssm.inner_size"), 2048);
+            add_kv!(kv_u32, &format!("{arch}.ssm.conv_kernel"), 4);
+        }
         add_kv!(kv_u32, "prism.hadamard.version", 2);
         add_kv!(kv_bool, "prism.hadamard.tied_output", true);
         add_kv!(kv_str, "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard");
@@ -434,7 +523,7 @@ mod tests {
         add_kv!(kv_arr_str, "prism.hadamard.inverse_weight_names", &["token_embd.weight"]);
         add_kv!(kv_arr_str, "prism.hadamard.weight_names", &rot_refs);
         add_kv!(kv_str, "prism.hadamard.sign_mode", "explicit");
-        add_kv!(kv_arr_u32, "prism.hadamard.sign_widths", &[512, 2048, 4096, 6144]);
+        add_kv!(kv_arr_u32, "prism.hadamard.sign_widths", &widths);
         add_kv!(kv_arr_i32, "prism.hadamard.sign_values", &sign_vals);
 
         let mut buf = Vec::new();
@@ -454,8 +543,11 @@ mod tests {
         buf.resize(data_offset, 0);
         let mut f = std::fs::File::create(path)?;
         f.write_all(&buf)?;
-        // Sparse backing so all 320 tensors fit within the mapped data region without writing 167 MB.
-        f.set_len((data_offset + 2048 * 248320 / 256 * 84) as u64)?;
+        // The fixture tests metadata and inventory. All tensors can share sparse backing.
+        let longest_tensor = tensors.iter().map(|(_, dims, ty)| {
+            GgmlType::from_u32(*ty).unwrap().row_bytes(dims[0]) * dims[1..].iter().product::<u64>() as usize
+        }).max().unwrap();
+        f.set_len((data_offset + longest_tensor) as u64)?;
         Ok(())
     }
 
@@ -472,7 +564,7 @@ mod tests {
         write_synthetic_bonsai_gguf(&path, &opts)?;
         let gguf = crate::gguf::Gguf::open(&path)?;
         let model = Model::load(&gguf)?;
-        check_bonsai(&model, 256, 32)?;
+        check_model(&model, 256, 32)?;
         drop(model);
         drop(gguf);
         let _ = std::fs::remove_dir_all(&dir);
@@ -495,9 +587,112 @@ mod tests {
             write_synthetic_bonsai_gguf(&path, &opts)?;
             let gguf = crate::gguf::Gguf::open(&path)?;
             let model = Model::load(&gguf)?;
-            assert!(check_bonsai(&model, 256, 32).is_err(), "{file} should be rejected");
+            assert!(check_model(&model, 256, 32).is_err(), "{file} should be rejected");
         }
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rs06_h_checks_model_capabilities_before_cuda() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs06_h_model_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("bonsai.gguf");
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts { value_dim: Some(256), ..Default::default() })?;
+        {
+            let gguf = crate::gguf::Gguf::open(&path)?;
+            let mut model = Model::load(&gguf)?;
+            check_model(&model, 4096, 32)?;
+            for hd in [64, 128, 512] {
+                model.cfg.head_dim = hd;
+                let error = check_model(&model, 256, 32).unwrap_err().to_string();
+                assert!(error.contains(if hd == 512 { "unsupported" } else { "model decode is unvalidated" }), "{error}");
+            }
+            model.cfg.head_dim = 256;
+            for nkv in [0, 3, 8] {
+                model.cfg.n_head_kv = nkv;
+                assert!(check_model(&model, 256, 32).unwrap_err().to_string().contains("attention head counts"));
+            }
+            model.cfg.n_head_kv = 2;
+            for n_rot in [0, 63, 258] {
+                model.cfg.n_rot = n_rot;
+                assert!(check_model(&model, 256, 32).unwrap_err().to_string().contains("text RoPE"));
+            }
+            model.cfg.n_rot = 64;
+            model.cfg.q_gate = false;
+            assert!(check_model(&model, 256, 32).is_err());
+            model.cfg.q_gate = true;
+            model.cfg.n_expert = 2;
+            assert!(check_model(&model, 256, 32).unwrap_err().to_string().contains("MoE"));
+        }
+
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts { value_dim: Some(128), ..Default::default() })?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        assert!(check_model(&model, 256, 32).unwrap_err().to_string().contains("equal key and value"));
+        drop(model);
+        drop(gguf);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs06_h_allows_compatible_dense_geometry_with_different_model_dimensions() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs06_h_dense_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("compatible.gguf");
+        let opts = SyntheticOpts {
+            name: "Synthetic dense model", layers: 8, ff: 4096, vocab: 8192, ..Default::default()
+        };
+        write_synthetic_bonsai_gguf(&path, &opts)?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let mut model = Model::load(&gguf)?;
+        let weights = check_model(&model, 512, 32)?;
+        assert_eq!(weights, super::super::part_weight_bytes(&model, 0..8, true));
+        assert_eq!(super::kv_bytes(&model, 512), 2 << 20);
+        assert_eq!(super::recurrent_bytes(&model), 6 * (3 * 6144 + 2048 * 128) * 4);
+
+        model.cfg.n_embd = 1536;
+        assert!(check_model(&model, 512, 32).unwrap_err().to_string().contains("widths of n_embd"));
+        model.cfg.n_embd = 2048;
+        model.cfg.n_ff = 49_152;
+        assert!(check_model(&model, 512, 32).unwrap_err().to_string().contains("shared memory"));
+        model.cfg.n_ff = 4096;
+        model.cfg.ssm_conv = 5;
+        assert!(check_model(&model, 512, 32).unwrap_err().to_string().contains("DeltaNet"));
+        drop(model);
+        drop(gguf);
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts { attention_only: true, ..opts })?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        check_model(&model, 512, 32)?;
+        assert_eq!(super::kv_bytes(&model, 512), 8 << 20);
+        assert_eq!(super::recurrent_bytes(&model), 0);
+        drop(model);
+        drop(gguf);
+        let mut gguf = crate::gguf::Gguf::open(&path)?;
+        gguf.meta.insert("qwen35.attention.head_count".into(), crate::gguf::Value::U32(0));
+        gguf.meta.remove("qwen35.attention.key_length");
+        let err = Model::load(&gguf).err().expect("zero head count must fail");
+        assert!(err.to_string().contains("attention.head_count must be positive"));
+        drop(gguf);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs06_h_checks_linear_kv_context_boundaries() -> anyhow::Result<()> {
+        use super::check_kv_end;
+
+        for ctx in [256, 512, 1024, 2048, 4096] {
+            assert_eq!(check_kv_end(ctx - 32, 32, ctx, 0)?, ctx);
+            assert_eq!(check_kv_end(ctx - 1, 1, ctx, 0)?, ctx);
+            assert!(check_kv_end(ctx - 31, 32, ctx, 0).is_err());
+            assert!(check_kv_end(ctx, 1, ctx, 0).is_err());
+            assert!(check_kv_end(ctx, 0, ctx, 0).is_err());
+            assert!(check_kv_end(ctx - 1, 1, ctx, 1).is_err());
+        }
+        assert!(check_kv_end(usize::MAX, 1, 4096, 0).is_err());
         Ok(())
     }
 
@@ -510,11 +705,11 @@ mod tests {
         let gguf = crate::gguf::Gguf::open(&path)?;
         let model = Model::load(&gguf)?;
         for ctx in [256usize, 512, 1024, 2048, 4096] {
-            check_bonsai(&model, ctx, 32)?;
+            check_model(&model, ctx, 32)?;
         }
-        assert!(check_bonsai(&model, 0, 32).is_err());
-        assert!(check_bonsai(&model, 3, 4).is_err());
-        assert!(check_bonsai(&model, 4097, 32).is_err());
+        assert!(check_model(&model, 0, 32).is_err());
+        assert!(check_model(&model, 3, 4).is_err());
+        assert!(check_model(&model, 4097, 32).is_err());
         assert_eq!(super::kv_bytes(&model, 256), 3 << 20);
         assert_eq!(super::kv_bytes(&model, 4096), 48 << 20);
         super::check_vram_budget(600 << 20, 2048 << 20, 256 << 20, 4096, "test")?;

@@ -854,15 +854,25 @@ fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
     &tokens[..keep.min(tokens.len().saturating_sub(1))]
 }
 
+fn check_gpu_dense_hadamard_widths(c: &crate::config::ModelConfig) -> anyhow::Result<()> {
+    ensure!(c.n_head.checked_mul(c.head_dim) == Some(c.n_embd)
+        && (c.ssm_d_inner == 0 || c.ssm_d_inner == c.n_embd),
+        "a rotated (prism.hadamard) dense file runs on the GPU only with attention and ssm_out widths of n_embd");
+    Ok(())
+}
+
 mod pascal;
 
 impl<'a> GpuModel<'a> {
-    /// Open the explicit single-device RS05/RS06 Bonsai profile. The ordinary backend is never tried.
+    /// Load a compatible single-device Pascal dense model through the explicit CUDA backend.
     pub fn load_pascal(m: &'a Model<'a>, device: usize, ctx: usize, chunk: usize, vram_margin: usize) -> anyhow::Result<Self> {
-        pascal::check_bonsai(m, ctx, chunk)?;
+        let weights = pascal::check_model(m, ctx, chunk)
+            .map_err(|err| anyhow::anyhow!("Unsupported Pascal model configuration: {err:#}"))?;
         let gpu = Box::new(crate::cuda::Gpu::new_pascal(device)?);
         let (free0, total0) = gpu.mem_info()?;
-        pascal::check_vram_budget(free0, total0, vram_margin.saturating_add(pascal::kv_bytes(m, ctx)), ctx, "pre-load")?;
+        let required = vram_margin.saturating_add(weights)
+            .saturating_add(pascal::kv_bytes(m, ctx)).saturating_add(pascal::recurrent_bytes(m));
+        pascal::check_vram_budget(free0, total0, required, ctx, "pre-load")?;
         let mut model = Self::load(m, gpu, ctx, chunk, vram_margin, 0)?;
         let (free, total) = model.gpu.mem_info()?;
         pascal::check_vram_budget(free, total, vram_margin, ctx, "loaded")?;
@@ -1370,8 +1380,7 @@ impl<'a> GpuModel<'a> {
                 if r.dense {
                     // A dense file rotates the inputs of its mixer and FFN matrices; the rotation of the attention and
                     // ssm_out inputs goes through "hr" with the n_embd signs.
-                    anyhow::ensure!(c.n_head * c.head_dim == c.n_embd && (c.ssm_d_inner == 0 || c.ssm_d_inner == c.n_embd),
-                        "a rotated (prism.hadamard) dense file runs on the GPU only with attention and ssm_out widths of n_embd");
+                    check_gpu_dense_hadamard_widths(c)?;
                     Some([up(c.n_embd)?, up(c.n_ff)?])
                 } else {
                     Some([up(c.n_embd)?, up(c.n_ff_exp)?])
@@ -2118,7 +2127,7 @@ impl<'a> GpuModel<'a> {
     /// the logits if asked (else empty: greedy rows copy back only the token). Each forward is graphed by its slots
     /// and attention regimes, so keep the rows in slot order.
     pub fn step_rows(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
-        ensure!(!self.gpu.experimental_pascal(), "experimental Bonsai does not support batched decode");
+        ensure!(!self.gpu.experimental_pascal(), "experimental Pascal does not support batched decode");
         let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
         ensure!((1..=step_rows_max()).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
         ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
@@ -3270,7 +3279,7 @@ impl<'a> GpuModel<'a> {
     fn run(&self, nt: usize) -> anyhow::Result<()> {
         if self.gpu.experimental_pascal() {
             ensure!(nt == 1 && self.rope_offset == 0 && !self.mrope && !self.windowed(self.cur),
-                "experimental Bonsai CUDA requires single-token decode of a linear text sequence");
+                "experimental Pascal CUDA requires single-token decode of a linear text sequence");
             pascal::check_kv(self, nt)?;
         }
         let gq = gq_min(self.pos, nt);

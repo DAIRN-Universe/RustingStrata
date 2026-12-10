@@ -137,7 +137,10 @@ impl Hadamard {
         anyhow::ensure!(named == want, "prism.hadamard.weight_names lists {} tensors, the file has {} {}: only files with all of them rotated are supported",
             named.len(), want.len(), if dense { "rotatable matrices" } else { "routed expert tensors" });
         anyhow::ensure!(!tied || !g.tensors.contains_key("output.weight"), "prism.hadamard.tied_output with an output.weight");
-        let mut widths: Vec<usize> = want.iter().chain(&inverse).map(|n| g.tensors[*n].dims[0] as usize).collect();
+        let mut widths: Vec<usize> = want.iter().chain(&inverse).map(|n| {
+            g.tensors[*n].dims.first().copied().map(|w| w as usize)
+                .with_context(|| format!("{n}: missing Hadamard input width"))
+        }).collect::<anyhow::Result<_>>()?;
         widths.sort_unstable();
         widths.dedup();
         anyhow::ensure!(widths.iter().all(|w| w % block == 0), "prism.hadamard.block_size {block} does not divide the input widths {widths:?}");
@@ -173,8 +176,9 @@ impl Hadamard {
     /// Where entry j of the regrouped `ssm_out` input comes from (`None`: no reorder). The tiled order has entry
     /// h + hd (k + nk r), the grouped one h + hd (r + rep k).
     pub fn ssm_out_perm(&self, n: usize, nk: usize, nv: usize) -> Option<Vec<u32>> {
+        if !self.gdn_v_grouped || nk == 0 { return None; }
         let rep = nv / nk;
-        if !self.gdn_v_grouped || rep <= 1 { return None; }
+        if rep <= 1 { return None; }
         let hd = n / nv;
         Some((0..n).map(|j| { let (h, r, k) = (j % hd, j / hd % rep, j / hd / rep); (h + hd * (k + nk * r)) as u32 }).collect())
     }
@@ -237,6 +241,7 @@ fn hadamard_ssm_out_regroups_the_value_heads() {
     let h = Hadamard { block: 8, signs: vec![vec![1.0; 8]], dense: true, gdn_v_grouped: true };
     assert_eq!(h.ssm_out_perm(8, 2, 4).unwrap(), [0, 1, 4, 5, 2, 3, 6, 7]);
     assert!(h.ssm_out_perm(8, 4, 4).is_none());
+    assert!(h.ssm_out_perm(0, 0, 0).is_none());
 }
 
 #[derive(Clone, Debug)]
@@ -324,7 +329,8 @@ impl ModelConfig {
         };
         let f = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_f32());
         let n_nextn = opt("nextn_predict_layers");
-        let n_layer = req("block_count")? - n_nextn;
+        let n_layer = req("block_count")?.checked_sub(n_nextn)
+            .context("nextn_predict_layers exceeds block_count")?;
         let flags = |k: &str| -> anyhow::Result<Option<Vec<bool>>> {
             let key = format!("{arch}.{k}");
             let Some(v) = g.meta.get(&key) else { return Ok(None) };
@@ -346,6 +352,7 @@ impl ModelConfig {
         let has_delta = layers.contains(&LayerKind::Delta);
         let ssm = |k: &str| if has_delta { req(k) } else { Ok(opt(k)) };
         let (n_embd, n_head) = (req("embedding_length")?, req("attention.head_count")?);
+        ensure!(n_head > 0, "attention.head_count must be positive");
         let head_dim = match opt("attention.key_length") { 0 => n_embd / n_head, v => v };
         let n_expert = opt("expert_count");
         anyhow::ensure!(n_expert <= 512, "{n_expert} experts (at most 512 supported)");
@@ -418,7 +425,7 @@ impl ModelConfig {
             }),
             rope_base: f("rope.freq_base").unwrap_or(10000.0),
             eps: f("attention.layer_norm_rms_epsilon").context("missing rms epsilon")?,
-            n_vocab: emb.dims[1] as usize,
+            n_vocab: *emb.dims.get(1).context("token_embd.weight must be a matrix")? as usize,
             n_ff: opt("feed_forward_length"),
             n_expert,
             n_expert_used: opt("expert_used_count"),

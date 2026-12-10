@@ -791,19 +791,19 @@ impl Engine {
     fn check_pascal_options(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.gpu && self.backend.as_deref() == Some("cuda") && self.device.len() == 1
             && self.parallel <= 1 && self.split.is_none() && !self.cpu_fallback,
-            "experimental Bonsai requires --gpu --backend cuda and one device/slot");
+            "experimental Pascal requires --gpu --backend cuda and one device/slot");
         anyhow::ensure!(!matches!(self.chunk, Some(ChunkArg::Dynamic)),
-            "experimental Bonsai requires a fixed --chunk, not dynamic");
+            "experimental Pascal requires a fixed --chunk, not dynamic");
         let (k, v) = effective_kv(&self.kv, self.k.as_deref(), self.v.as_deref())?;
         anyhow::ensure!(k == "f16" && v == "f16" && !self.llama_numerics,
-            "experimental Bonsai requires FP16 K/V and default activation numerics");
+            "experimental Pascal requires FP16 K/V and default activation numerics");
         anyhow::ensure!(self.aux_model_path().is_none() && self.mtp.unwrap_or(0) == 0
             && !self.ngram_config()?.is_enabled() && self.lookup_cache_static.is_none() && self.lookup_cache_dynamic.is_none()
             && self.prompt_cache.is_none() && self.aux.is_empty() && self.lora.is_empty(),
-            "experimental Bonsai does not support drafts, prompt/lookup caches or adapters");
+            "experimental Pascal does not support drafts, prompt/lookup caches or adapters");
         anyhow::ensure!(!self.prefill_cpu && self.cpu_frac.is_none() && self.host_share == 0
             && !self.no_fused && self.tail_skip == 0 && self.short.is_none(),
-            "experimental Bonsai does not support expert offload or a custom prefill threshold");
+            "experimental Pascal does not support expert offload or a custom prefill threshold");
         Ok(())
     }
 
@@ -821,14 +821,15 @@ impl Engine {
         if experimental_pascal() {
             self.check_pascal_options()?;
             set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
-            let margin = vram_margins(&self.vram_margin, &self.device)?[0] << 20;
+            let margin = vram_margins(&self.vram_margin, &self.device)?[0]
+                .checked_mul(1 << 20).context("Pascal VRAM margin exceeds the byte range")?;
             let chunk = match self.chunk {
                 None => 32,
                 Some(ChunkArg::Fixed(n)) => n,
-                Some(ChunkArg::Dynamic) => anyhow::bail!("experimental Bonsai requires a fixed --chunk, not dynamic"),
+                Some(ChunkArg::Dynamic) => anyhow::bail!("experimental Pascal requires a fixed --chunk, not dynamic"),
             };
             let g = GpuModel::load_pascal(m, self.device[0], self.ctx, chunk, margin)?;
-            say!("experimental Bonsai settings: ctx {}, chunk {chunk}, FP16 KV, one slot and no drafts", self.ctx);
+            say!("Pascal model status Compatible (ctx {}, chunk {chunk}, FP16 KV, one slot)", self.ctx);
             return Ok(Runner::Gpu(Box::new(g)));
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
@@ -2201,25 +2202,30 @@ fn experimental_pascal() -> bool {
 }
 
 fn check_pascal_arch(g: &Gguf) -> anyhow::Result<()> {
-    anyhow::ensure!(!experimental_pascal() || g.get("general.architecture")?.as_str() == Some("qwen35"),
-        "experimental Pascal is limited to RS05-A Bonsai qwen35");
+    if experimental_pascal() {
+        let arch = g.get("general.architecture")?.as_str().unwrap_or_default();
+        let experts = g.meta.get(&format!("{arch}.expert_count")).and_then(|v| v.as_u64()).unwrap_or(0);
+        anyhow::ensure!(!arch.ends_with("moe") && experts == 0, "MoE is unsupported on experimental Pascal CUDA");
+        anyhow::ensure!(arch == "qwen35",
+            "Unsupported Pascal architecture: experimental CUDA requires the dense qwen35 execution path");
+    }
     Ok(())
 }
 
-/// The experimental Bonsai profile's command gate: text-only `generate`, `score`, `chat`, `serve`, and `interface`.
+/// The experimental Pascal profile's command gate: text-only `generate`, `score`, `chat`, `serve`, and `interface`.
 fn check_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
     match cmd {
         Cmd::Generate { engine, image, video, .. } | Cmd::Chat { engine, image, video, .. } => {
-            anyhow::ensure!(image.is_empty() && video.is_none(), "experimental Bonsai requires a text prompt");
+            anyhow::ensure!(image.is_empty() && video.is_none(), "experimental Pascal requires a text prompt");
             engine.check_pascal_options()?;
         }
         Cmd::Score { engine, .. } => engine.check_pascal_options()?,
         Cmd::Serve { engine, host, .. } => {
-            anyhow::ensure!(host.parallel <= 1, "experimental Bonsai requires --gpu --backend cuda and one device/slot");
+            anyhow::ensure!(host.parallel <= 1, "experimental Pascal requires --gpu --backend cuda and one device/slot");
             engine.check_pascal_options()?;
         }
         Cmd::Interface { .. } => {}
-        _ => anyhow::bail!("experimental Bonsai CUDA is available only for generate, score, chat, serve and interface"),
+        _ => anyhow::bail!("experimental Pascal CUDA is available only for generate, score, chat, serve and interface"),
     }
     Ok(())
 }

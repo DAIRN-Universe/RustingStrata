@@ -899,7 +899,7 @@ fn load_pascal_module(device: usize) -> anyhow::Result<(Arc<CudaContext>, HashMa
     let name = ctx.name()?;
     let baseline = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?;
     let optin = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?;
-    anyhow::ensure!(baseline == 49_152 && optin == baseline,
+    anyhow::ensure!(baseline == PASCAL_SHARED_LIMIT as i32 && optin == baseline,
         "unexpected sm_61 shared memory limits: {baseline} B baseline, {optin} B opt-in");
     crate::say!("RS03-A: CUDA context on device {device} ({name}), sm_61, {baseline} B baseline / {optin} B opt-in");
 
@@ -938,18 +938,60 @@ fn check_pascal_tiles(fns: &HashMap<String, CudaFunction>, baseline: i32) -> any
     Ok(())
 }
 
-fn check_pascal_decode(fns: &HashMap<String, CudaFunction>, limit: usize) -> anyhow::Result<()> {
-    use sys::CUfunction_attribute as Attr;
-    for (name, dynamic) in [("attn_decode_256", 8 * 256 * 4), ("attn_merge", 0)] {
-        let f = fns.get(name).with_context(|| format!("missing {name}"))?;
-        let stat = f.shared_size_bytes()? as usize;
-        let max_dynamic = f.get_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)?;
-        let max_threads = f.get_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?;
-        anyhow::ensure!(stat + dynamic <= limit && dynamic as i32 <= max_dynamic && max_threads >= 256,
-            "Pascal {name}: requires 256 threads and {stat} B static + {dynamic} B dynamic shared memory");
-        crate::say!("RS05-B: {name}: {stat} B static + {dynamic} B dynamic, {max_threads} max threads");
-    }
+const PASCAL_SHARED_LIMIT: usize = 49_152;
+
+pub(crate) fn check_pascal_q2_width(cols: usize) -> anyhow::Result<()> {
+    // Q2_0 GEMV stages an int8 activation and one FP32 scale for every 32 columns.
+    anyhow::ensure!(cols <= PASCAL_SHARED_LIMIT && Gpu::xq_smem(GgmlType::Q2_0, cols) as usize <= PASCAL_SHARED_LIMIT,
+        "Pascal Q2_0 projection width {cols} exceeds the GEMV shared memory limit");
     Ok(())
+}
+
+pub(crate) const PASCAL_MAX_CONTEXT: usize = 4096;
+pub(crate) const PASCAL_MAX_CHUNK: usize = 32;
+
+fn check_pascal_attention_geometry(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(pascal_prefill::TILES.iter().any(|tile| tile.hd == hd),
+        "unsupported SM 6.1 attention head dimension {hd}");
+    anyhow::ensure!(nkv == 2 && matches!(nh, 2 | 4 | 8 | 16),
+        "unsupported SM 6.1 attention head counts {nh}/{nkv}");
+    Ok(())
+}
+
+pub(crate) fn check_pascal_decode_geometry(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
+    check_pascal_attention_geometry(nh, nkv, hd)?;
+    // RS05-B validates this dispatch through the backend. Kernel evidence alone does not add entries here.
+    anyhow::ensure!(matches!((hd, nh, nkv), (256, 8, 2)),
+        "SM 6.1 HD={hd}, Q/KV={nh}/{nkv}: tiled prefill is validated, model decode is unvalidated");
+    Ok(())
+}
+
+fn decode_shared(hd: usize) -> usize { 8 * hd * 4 }
+
+fn grouped_decode_kernel(hd: usize, group: usize, staged_kv: bool) -> (String, usize) {
+    let (name, staging) = if staged_kv && hd == 128 && group == 4 {
+        ("attn_decode_gqa4_128".to_string(), 2 * 32 * hd * 2)
+    } else {
+        (format!("attn_decode_gqa_{hd}"), if staged_kv { 2 * 2 * 32 * hd * 2 } else { 0 })
+    };
+    (name, decode_shared(hd) + staging)
+}
+
+fn check_pascal_decode_kernel(fns: &HashMap<String, CudaFunction>, limit: usize, name: &str, dynamic: usize) -> anyhow::Result<()> {
+    use sys::CUfunction_attribute as Attr;
+    let f = fns.get(name).with_context(|| format!("missing {name}"))?;
+    let stat = f.shared_size_bytes()? as usize;
+    let max_dynamic = f.get_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)?;
+    let max_threads = f.get_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?;
+    anyhow::ensure!(stat + dynamic <= limit && dynamic as i32 <= max_dynamic && max_threads >= 256,
+        "Pascal {name}: {stat} B static + {dynamic} B dynamic exceeds {limit} B device or {max_dynamic} B function limit, or fewer than 256 threads ({max_threads})");
+    crate::say!("Pascal {name}: {stat} B static + {dynamic} B dynamic, {max_threads} max threads");
+    Ok(())
+}
+
+fn check_pascal_decode(fns: &HashMap<String, CudaFunction>, limit: usize) -> anyhow::Result<()> {
+    check_pascal_decode_kernel(fns, limit, "attn_decode_256", decode_shared(256))?;
+    check_pascal_decode_kernel(fns, limit, "attn_merge", 0)
 }
 
 impl Gpu {
@@ -959,7 +1001,7 @@ impl Gpu {
 
     pub(crate) fn new_pascal(device: usize) -> anyhow::Result<Gpu> {
         anyhow::ensure!(std::env::var("STRATA_EXPERIMENTAL_PASCAL").as_deref() == Ok("1"),
-            "Bonsai on SM 6.1 requires STRATA_EXPERIMENTAL_PASCAL=1");
+            "SM 6.1 requires STRATA_EXPERIMENTAL_PASCAL=1");
         Self::open_device(device, true)
     }
 
@@ -971,18 +1013,18 @@ impl Gpu {
         let (maj, min) = ctx.compute_capability()?;
         // "CUDA init" so that `backend::open` falls back to Vulkan (naming this error) and the tests skip the backend.
         if pascal {
-            anyhow::ensure!((maj, min) == (6, 1), "experimental Bonsai CUDA requires sm_61, found sm_{maj}{min}");
+            anyhow::ensure!((maj, min) == (6, 1), "experimental Pascal CUDA requires sm_61, found sm_{maj}{min}");
             anyhow::ensure!(kv_k_mode == 0 && kv_v_mode == 0 && !llama_numerics(),
-                "experimental Bonsai CUDA requires FP16 K/V and default activation numerics");
+                "experimental Pascal CUDA requires FP16 K/V and default activation numerics");
             anyhow::ensure!(Tune::from_env() == Tune::def() && nvrtc::extra_opts().is_empty()
                 && ["STRATA_NO_DP4A", "STRATA_GEMM_TC", "STRATA_GEMV_BLOCK", "STRATA_GEMV_BLOCK_DENSE",
                     "STRATA_RPW", "STRATA_RPW_DENSE"]
                     .into_iter().all(|key| std::env::var_os(key).is_none()),
-                "experimental Bonsai CUDA requires the validated default kernel settings");
+                "experimental Pascal CUDA requires the validated default kernel settings");
             use sys::CUdevice_attribute as Attr;
             let baseline = ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?;
             let optin = ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?;
-            anyhow::ensure!(baseline == 49_152 && optin == baseline,
+            anyhow::ensure!(baseline == PASCAL_SHARED_LIMIT as i32 && optin == baseline,
                 "unexpected sm_61 shared memory limits: {baseline} B baseline, {optin} B opt-in");
         } else if let Some(msg) = min_arch_error(&ctx.name().unwrap_or_default(), (maj, min)) {
             return Err(anyhow::anyhow!("{msg}")).context("CUDA init");
@@ -995,7 +1037,7 @@ impl Gpu {
             std::env::var_os("STRATA_GEMM_TC").is_some(), std::env::var_os("STRATA_NO_DP4A").is_some())
             .context("no CUDA kernel policy for this device")?;
         if pascal {
-            crate::say!("experimental Bonsai CUDA: {name}, sm_61, FP16 KV, DP4A GEMV, FP32 FMA GEMM, CUDA Graph disabled");
+            crate::say!("experimental Pascal CUDA: {name}, sm_61, FP16 KV, DP4A GEMV, FP32 FMA GEMM, CUDA Graph disabled");
         } else {
             crate::say!("{}", device_log(device, &name, arch, (maj, min), policy.gemm == GemmMath::Fp32Fma));
         }
@@ -1384,9 +1426,10 @@ impl Gpu {
     fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
         let gq_min = if self.pascal {
-            anyhow::ensure!((nh, nkv, hd, nt) == (8, 2, 256, 1) && qg != 0
+            check_pascal_decode_geometry(nh, nkv, hd)?;
+            anyhow::ensure!(nt == 1 && qg != 0 && scale.is_finite() && ns1 == ATT_SPLITS_1
                 && xq == 0 && sel == 0 && sst == 0 && sink == 0 && win == 0 && kvt == 0,
-                "experimental Bonsai CUDA requires single-token gated dense decode");
+                "experimental Pascal CUDA requires single-token gated dense decode");
             i32::MAX
         } else { gq_min };
         let group = nh / nkv;  // query heads per KV head, served by one block (up to 8, G * hd <= 2048)
@@ -1395,14 +1438,13 @@ impl Gpu {
         let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
         let pz = (nh * ns * (hd + 2)) as i32;  // a token's partials, as attn_merge strides them
         // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
-        if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
+        if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, decode_shared(hd) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
         // attn_decode_gqa with the f16 cache at head_dim 128 or 256 also holds 2 chunks of K and V for its cp.async,
         // attn_decode_gqa4_128 one. Turing (sm_75) has 64 KB of shared memory a block: the head_dim 256 chunks do
         // not fit, so it loads them through registers instead (kernels.cu ATT_RUN_CP).
         let cp = self.kv_k_mode == 0 && self.kv_v_mode == 0 && (hd == 128 || (hd == 256 && self.int8_mma));
-        let g4 = cp && g == 4 && hd == 128;
-        let (name, cp) = if g4 { ("attn_decode_gqa4_128".to_string(), 2 * 32 * hd * 2) } else { (format!("attn_decode_gqa_{hd}"), if cp { 2 * 2 * 32 * hd * 2 } else { 0 }) };
-        if gq_min != i32::MAX { launch!(self, &name, cfg(((nh / g * nt) as u32, ns as u32), 256, (8 * hd * 4 + cp) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
+        let (name, shared) = grouped_decode_kernel(hd, g, cp);
+        if gq_min != i32::MAX { launch!(self, &name, cfg(((nh / g * nt) as u32, ns as u32), 256, shared as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
         launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 }, part, qg, out, hd as i32, ns as i32, step, ns1 as i32, gq_min, xq, sink);
         Ok(())
     }
@@ -1574,7 +1616,7 @@ impl Backend for Gpu {
     fn experimental_pascal(&self) -> bool { self.pascal }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
-        anyhow::ensure!(!self.pascal, "experimental Bonsai CUDA does not support shared backends");
+        anyhow::ensure!(!self.pascal, "experimental Pascal CUDA does not support shared backends");
         let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
@@ -2422,16 +2464,11 @@ impl Backend for Gpu {
             return self.attn_prefill_m(q, kc, vc, qg, out, step, t, nh, nkv, hd, scale, qm, mw, sink, win);
         }
         use pascal_prefill::launch::{Options, Request, check_addresses};
-        anyhow::ensure!((nh, nkv, hd) == (8, 2, 256) && qg != 0,
-            "experimental Bonsai CUDA requires 8/2/256 gated prefill");
-        anyhow::ensure!((1..=32).contains(&t) && pos.checked_add(t).is_some_and(|end| end <= 256),
-            "experimental Bonsai CUDA prefill requires 1..=32 queries within a 256-row context");
         check_addresses(q, kc, vc, qg, out, step)?;
         let lengths = lengths.context("Pascal prefill requires model buffer extents")?;
-        anyhow::ensure!(lengths.gate.is_some(), "Pascal prefill requires gate buffer extent");
         let request = Request { start: pos, queries: t, nh, nkv, hd, scale };
         let options = Options { k_mode: self.kv_k_mode, v_mode: self.kv_v_mode, qm, mw, sink, win };
-        let Some(plan) = request.plan(lengths, options)? else { return Ok(()); };
+        let plan = request.model_plan(lengths, options)?;
         anyhow::ensure!(self.nb.load(Relaxed) == usize::MAX &&
             self.stream.capture_status()? == sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE,
             "Pascal prefill requires the uncaptured main stream");
@@ -3096,6 +3133,31 @@ mod tests {
         for cc in [(7, 0), (7, 5), (8, 0)] {
             assert!(!policy(cc).device_source(0, 0).contains("PASCAL_PREFILL_THREADS"));
             assert!(!policy(cc).kernel_names().iter().any(|name| name.starts_with("attn_prefill_pascal_")));
+        }
+    }
+
+    #[test]
+    fn rs06_h_checks_pascal_attention_policy_and_decode_resources() {
+        use super::{check_pascal_attention_geometry, check_pascal_decode_geometry, decode_shared, grouped_decode_kernel};
+
+        for (hd, shared) in [(64, 2048), (128, 4096), (256, 8192)] {
+            assert_eq!(decode_shared(hd), shared);
+            for group in [1, 2, 4, 8] {
+                let nh = 2 * group;
+                assert!(check_pascal_attention_geometry(nh, 2, hd).is_ok());
+                assert_eq!(check_pascal_decode_geometry(nh, 2, hd).is_ok(), hd == 256 && group == 4);
+                let (name, dynamic) = grouped_decode_kernel(hd, group, hd == 128);
+                let (expected, bytes) = match (hd, group) {
+                    (128, 4) => ("attn_decode_gqa4_128".to_string(), 20_480),
+                    (128, _) => ("attn_decode_gqa_128".to_string(), 36_864),
+                    _ => (format!("attn_decode_gqa_{hd}"), shared),
+                };
+                assert_eq!((name, dynamic), (expected, bytes));
+            }
+        }
+        for (nh, nkv, hd) in [(0, 2, 256), (8, 0, 256), (8, 3, 256), (6, 2, 256), (8, 2, 512)] {
+            assert!(check_pascal_attention_geometry(nh, nkv, hd).is_err());
+            assert!(check_pascal_decode_geometry(nh, nkv, hd).is_err());
         }
     }
 

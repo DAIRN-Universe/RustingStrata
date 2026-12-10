@@ -7,7 +7,8 @@ use super::TILES;
 use super::launch::{Options, Request, prefill};
 use crate::cuda::attention_reference::{DECODE_REL_L2_TOLERANCE, decode_f64, fp16_bits};
 use crate::cuda::quant_reference::{rel_l2, xs};
-use crate::cuda::{ATT_SPLITS, ATT_SPLITS_1, Gpu, cfg, load_pascal_module};
+use crate::cuda::pascal_attention_test::{DecodeProbe, KV_LENGTHS, gated_decode_reference};
+use crate::cuda::{ATT_SPLITS, ATT_SPLITS_1, Gpu, PASCAL_MAX_CHUNK, load_pascal_module};
 
 #[test]
 #[ignore = "requires SM 6.1 and the compiled experimental module in XDG_CACHE_HOME"]
@@ -38,8 +39,31 @@ fn rs04_b_checks_pascal_tiled_prefill() -> anyhow::Result<()> {
                     start, queries, nh: 2 * group, nkv: 2, hd: tile.hd,
                     scale: 1.0 / (tile.hd as f32).sqrt(),
                 };
-                check_case(&stream, &functions, request, gated, extreme)
+                check_case(&stream, &functions, request, gated, extreme, false)
                     .with_context(|| format!("HD={} G={group} start={start} T={queries} gate={gated} extreme={extreme}", tile.hd))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires SM 6.1 and the compiled experimental module in XDG_CACHE_HOME"]
+fn rs06_h_checks_prefill_then_decode() -> anyhow::Result<()> {
+    let (ctx, functions, cache_hit) = load_pascal_module(0)?;
+    ensure!(cache_hit, "run the Pascal module load test with this cache first");
+    let stream = ctx.new_stream()?;
+    for tile in TILES {
+        for group in [1, 2, 4, 8] {
+            for prefix in KV_LENGTHS {
+                let prefill_end = prefix.saturating_sub(1).max(1);
+                let queries = prefill_end.min(PASCAL_MAX_CHUNK);
+                let request = Request {
+                    start: prefill_end - queries, queries, nh: 2 * group, nkv: 2, hd: tile.hd,
+                    scale: 1.0 / (tile.hd as f32).sqrt(),
+                };
+                check_case(&stream, &functions, request, true, false, prefix > 1)
+                    .with_context(|| format!("HD={} G={group} prefix={prefix}", tile.hd))?;
             }
         }
     }
@@ -48,7 +72,7 @@ fn rs04_b_checks_pascal_tiled_prefill() -> anyhow::Result<()> {
 
 fn check_case(
     stream: &Arc<CudaStream>, functions: &HashMap<String, CudaFunction>, request: Request,
-    gated: bool, extreme: bool,
+    gated: bool, extreme: bool, decode_next: bool,
 ) -> anyhow::Result<()> {
     let Request { start, queries, nh, nkv, hd, scale } = request;
     let q_stride = nh * hd;
@@ -85,6 +109,11 @@ fn check_case(
     let mut initial_v = vb.clone();
     initial_k[prefix_len..].fill(0x7e00);
     initial_v[prefix_len..].fill(0x7e00);
+    if decode_next {
+        // Reserve the decode row and an uninitialized future row in the same allocations.
+        initial_k.resize(kv_count + 2 * kv_stride, 0x7e00);
+        initial_v.resize(kv_count + 2 * kv_stride, 0x7e00);
+    }
     let mut dk = stream.clone_htod(initial_k.as_slice())?;
     let mut dv = stream.clone_htod(initial_v.as_slice())?;
     let dg = gate.as_deref().map(|g| stream.clone_htod(g)).transpose()?;
@@ -105,7 +134,11 @@ fn check_case(
     // SAFETY: exact-size, initialized contiguous inputs on this stream and a distinct output.
     unsafe { prefill(stream, functions, request, &dq, &dk, &dv, dg.as_ref(), &mut out, &ds, Options::default()) }?;
     stream.synchronize()?;
-    ensure!(stream.clone_dtoh(&dk)? == kb && stream.clone_dtoh(&dv)? == vb, "KV store bits differ from the CPU reference");
+    for (device, reference) in [(&dk, &kb), (&dv, &vb)] {
+        let cached = stream.clone_dtoh(device)?;
+        ensure!(&cached[..kv_count] == reference
+            && cached[kv_count..].iter().all(|&v| v == 0x7e00), "KV store bits differ from the CPU reference or a canary");
+    }
     let got = stream.clone_dtoh(&out)?;
     ensure!(got[output_count..].iter().all(|v| v.to_bits() == canary.to_bits()), "output canary overwritten");
     ensure!(stream.clone_dtoh(&ds)?.as_slice() == step.as_slice(), "step modified");
@@ -200,65 +233,75 @@ fn check_case(
     if hd == 256 && start == 1060 && (nh == nkv || nh == 8 * nkv) {
         // Compare the last query to the same RS03-E decode/merge geometry and its own prefix.
         let dq_last = stream.clone_htod(&q[output_count - q_stride..])?;
-        let last_step = [(start + queries - 1) as i32, 0];
-        let last_ds = stream.clone_htod(&last_step[..])?;
         let dg_last = gate.as_ref().map(|g| stream.clone_htod(&g[g.len() - 2 * q_stride..])).transpose()?;
-        let decoded = decode_256(stream, functions, request, &dq_last, &dk, &dv, dg_last.as_ref(), &last_ds)?;
+        let probe = DecodeProbe { hd, nh, nkv, scale };
+        let decoded = probe.run(stream, functions, start + queries, nh != nkv, &dq_last, &dk, &dv, dg_last.as_ref())?;
         ensure!(decoded.iter().all(|value| value.is_finite()), "non-finite decode output");
         let error = rel_l2(&decoded, &got[output_count - q_stride..]);
         ensure!(error <= DECODE_REL_L2_TOLERANCE, "prefill/decode relative L2 error {error:.3e}");
         eprintln!("RS04-B: HD=256 G={} prefix={} decode relative L2 {error:.3e}", nh / nkv, start + queries);
     }
+    if decode_next {
+        let next = start + queries;
+        let q = xs(q_stride + 11).split_off(11);
+        let gate = xs(2 * q_stride + 13).split_off(13);
+        let k = xs(kv_stride + 17).split_off(17);
+        let v = xs(kv_stride + 19).split_off(19);
+        let dq = stream.clone_htod(&q)?;
+        let dg = stream.clone_htod(&gate)?;
+        let dxk = stream.clone_htod(&k)?;
+        let dxv = stream.clone_htod(&v)?;
+        let ds = stream.clone_htod(&[next as i32, 0x1234])?;
+        let mut store = stream.launch_builder(&functions["kv_store"]);
+        store.arg(&dxk).arg(&dxv).arg(&mut dk).arg(&mut dv)
+            .arg(&row_width).arg(&row_width).arg(&ds).arg(&hd_arg);
+        // SAFETY: the cache has a reserved row at next and the sources cover one full KV row.
+        unsafe { store.launch(Gpu::grid(kv_stride)) }?;
+        let mut kb = kb;
+        let mut vb = vb;
+        kb.extend(fp16_bits(&k));
+        vb.extend(fp16_bits(&v));
+        for (device, reference) in [(&dk, &kb), (&dv, &vb)] {
+            let cached = stream.clone_dtoh(device)?;
+            ensure!(&cached[..reference.len()] == reference
+                && cached[reference.len()..].iter().all(|&v| v == 0x7e00), "decode KV store modified prefix, row or canary");
+        }
+        let probe = DecodeProbe { hd, nh, nkv, scale };
+        let expected = gated_decode_reference(&q, &kb, &vb, &probe, &gate);
+        for grouped in [false, true] {
+            let actual = probe.run(stream, functions, next + 1, grouped, &dq, &dk, &dv, Some(&dg))?;
+            for (head, (a, b)) in actual.chunks_exact(hd).zip(expected.chunks_exact(hd)).enumerate() {
+                let err = rel_l2(a, b);
+                ensure!(err <= DECODE_REL_L2_TOLERANCE,
+                    "prefill → decode prefix {} grouped={grouped} head {head}: relative L2 {err:.3e}", next + 1);
+            }
+        }
+    }
     eprintln!("RS04-B: HD={hd} G={} start={start} T={queries} gate={gated} extreme={extreme}: worst head relative L2 {worst_rel:.3e}, max abs {max_abs:.3e}", nh / nkv);
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decode_256(
-    stream: &Arc<CudaStream>, functions: &HashMap<String, CudaFunction>, request: Request,
-    q: &cudarc::driver::CudaSlice<f32>, k: &cudarc::driver::CudaSlice<u16>, v: &cudarc::driver::CudaSlice<u16>,
-    gate: Option<&cudarc::driver::CudaSlice<f32>>, step: &cudarc::driver::CudaSlice<i32>,
-) -> anyhow::Result<Vec<f32>> {
-    let Request { hd, nh, nkv, scale, .. } = request;
-    let group = nh / nkv;
-    let (name, splits, threshold) = if group == 1 {
-        ("attn_decode_256", ATT_SPLITS_1, i32::MAX)
-    } else {
-        ("attn_decode_gqa_256", ATT_SPLITS, 0)
-    };
-    let pz = (nh * ATT_SPLITS * (hd + 2)) as i32;
-    let mut part = stream.alloc_zeros::<f32>(pz as usize)?;
-    let mut out = stream.alloc_zeros::<f32>(nh * hd)?;
-    let (heads, kv_heads, hd_arg) = (nh as i32, nkv as i32, hd as i32);
-    let (ns, ns1, nt, zero, null) = (ATT_SPLITS as i32, ATT_SPLITS_1 as i32, 1i32, 0i32, 0u64);
-    let mut launch = stream.launch_builder(&functions[name]);
-    launch.arg(q).arg(k).arg(v).arg(&mut part).arg(step)
-        .arg(&heads).arg(&kv_heads).arg(&hd_arg).arg(&scale).arg(&threshold)
-        .arg(&pz).arg(&nt).arg(&null).arg(&zero).arg(&null).arg(&zero).arg(&null);
-    // SAFETY: check_case supplies one HD=256 query, a full KV prefix and an RS03-E split layout.
-    unsafe { launch.launch(cfg(((nh / group) as u32, splits as u32), 256, (8 * hd * 4) as u32)) }?;
-    let mut launch = stream.launch_builder(&functions["attn_merge"]);
-    launch.arg(&part);
-    if let Some(gate) = gate {
-        launch.arg(gate);
-    } else {
-        launch.arg(&null);
-    }
-    launch.arg(&mut out).arg(&hd_arg).arg(&ns).arg(step).arg(&ns1).arg(&threshold).arg(&null).arg(&null);
-    // SAFETY: merge consumes the same split layout as decode for this one query.
-    unsafe { launch.launch(cfg((nh as u32, 1), 256, 0)) }?;
-    stream.synchronize()?;
-    Ok(stream.clone_dtoh(&out)?)
 }
 
 #[test]
 #[ignore = "requires the experimental SM 6.1 CUDA backend"]
 fn rs05_b_bonsai_attention_dispatch() -> anyhow::Result<()> {
-    use crate::backend::{Backend, PrefillLengths};
+    check_bonsai_attention_dispatch(&Gpu::new_pascal(0)?, 256)
+}
 
+#[test]
+#[ignore = "requires the experimental SM 6.1 CUDA backend"]
+fn rs06_h_checks_bonsai_dispatch_extended_context() -> anyhow::Result<()> {
     let gpu = Gpu::new_pascal(0)?;
-    let g: &dyn Backend = &gpu;
-    let (nh, nkv, hd, ctx, queries) = (8, 2, 256, 256, 3);
+    // Three rows ending at 257 cross the former 256-row cutoff.
+    for ctx in [257, 512, 1024, 2048, 4096] {
+        check_bonsai_attention_dispatch(&gpu, ctx)?;
+    }
+    Ok(())
+}
+
+fn check_bonsai_attention_dispatch(g: &dyn crate::backend::Backend, ctx: usize) -> anyhow::Result<()> {
+    use crate::backend::PrefillLengths;
+
+    let (nh, nkv, hd, queries) = (8, 2, 256, 3);
     let (q_stride, kv_stride) = (nh * hd, nkv * hd);
     let start = ctx - queries;
     let scale = 0.0625;
@@ -321,6 +364,6 @@ fn rs05_b_bonsai_attention_dispatch() -> anyhow::Result<()> {
         "decode did not use the fixed one-head split layout");
     let err = rel_l2(&got[..q_stride], &last);
     ensure!(err <= DECODE_REL_L2_TOLERANCE, "Pascal decode: relative L2 {err:e}");
-    eprintln!("RS05-B: gated 8/2/256 prefill and decode at end of 256-row KV, decode relative L2 {err:e}");
+    eprintln!("RS05-B: gated 8/2/256 prefill and decode at end of {ctx}-row KV, decode relative L2 {err:e}");
     Ok(())
 }

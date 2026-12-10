@@ -94,6 +94,17 @@ pub(super) mod launch {
     }
 
     impl Request {
+        pub(in crate::cuda) fn model_plan(self, lengths: Lengths, options: Options) -> anyhow::Result<Plan> {
+            use crate::cuda::{PASCAL_MAX_CHUNK, PASCAL_MAX_CONTEXT};
+
+            crate::cuda::check_pascal_attention_geometry(self.nh, self.nkv, self.hd)?;
+            ensure!((1..=PASCAL_MAX_CHUNK).contains(&self.queries)
+                && self.start.checked_add(self.queries).is_some_and(|end| end <= PASCAL_MAX_CONTEXT),
+                "Pascal model prefill requires 1..={PASCAL_MAX_CHUNK} queries within {PASCAL_MAX_CONTEXT} rows");
+            ensure!(lengths.gate.is_some(), "Pascal prefill requires gate buffer extent");
+            self.plan(lengths, options)?.context("empty Pascal model prefill plan")
+        }
+
         pub(in crate::cuda) fn plan(self, lengths: Lengths, options: Options) -> anyhow::Result<Option<Plan>> {
             ensure!(options.k_mode == 0 && options.v_mode == 0, "Pascal prefill requires FP16 K and V");
             ensure!(options.qm == 0 && options.mw == 0 && options.sink == 0 && options.win == 0,
@@ -181,6 +192,37 @@ pub(super) mod launch {
         assert!(check_addresses(4, 4, 4, 4, 8, 4).is_err());
         assert!(check_addresses(8, 2, 4, 4, 8, 4).is_err());
         assert!(check_addresses(8, 4, 4, 0, 8, 4).is_err());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn rs06_h_checks_model_prefill_dispatch_and_extents() -> anyhow::Result<()> {
+        for (hd, shared) in [(64, 16_512), (128, 28_800), (256, 34_944)] {
+            for nh in [2, 4, 8, 16] {
+                for ctx in [256, 512, 1024, 2048, 4096] {
+                    let request = Request { start: ctx - 32, queries: 32, nh, nkv: 2, hd, scale: 1.0 };
+                    let q = 32 * nh * hd;
+                    let kv = ctx * 2 * hd;
+                    let lengths = Lengths { q, out: q, k: kv, v: kv, gate: Some(2 * q), step: 2 };
+                    let options = Options::default();
+                    let plan = request.model_plan(lengths, options)?;
+                    assert_eq!(plan.tile.name(), format!("attn_prefill_pascal_{hd}"));
+                    assert_eq!(plan.config.shared_mem_bytes, shared);
+                    assert_eq!(plan.end as usize, ctx);
+
+                    let last = Request { start: ctx - 1, queries: 1, ..request };
+                    assert_eq!(last.model_plan(lengths, options)?.end as usize, ctx);
+                    assert!((Request { start: ctx, ..last }).model_plan(lengths, options).is_err());
+                    assert!((Request { queries: 33, ..request }).model_plan(lengths, options).is_err());
+                    assert!((Request { nh: 6, ..request }).model_plan(lengths, options).is_err());
+                    assert!(request.model_plan(Lengths { k: kv - 1, ..lengths }, options).is_err());
+                    assert!(request.model_plan(Lengths { v: kv - 1, ..lengths }, options).is_err());
+                    assert!(request.model_plan(Lengths { gate: None, ..lengths }, options).is_err());
+                    assert!(request.model_plan(lengths, Options { qm: 1, ..options }).is_err());
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]

@@ -701,7 +701,7 @@ impl GpuModel<'_> {
             anyhow::ensure!(input.is_none() && rows.is_none() && out.is_none() && self.pf_mrope.is_none()
                 && self.rope_offset == 0 && !self.windowed(self.cur)
                 && self.pf.as_ref().is_some_and(|p| toks.len() <= p.chunk),
-                "experimental Bonsai CUDA requires one linear text sequence");
+                "experimental Pascal CUDA requires one linear text sequence");
             super::pascal::check_kv(self, toks.len())?;
         }
         self.dflash_commit_ctx()?;

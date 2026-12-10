@@ -1,9 +1,13 @@
-use anyhow::Context;
-use cudarc::driver::{PushKernelArg, sys};
+use anyhow::{Context, ensure};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, PushKernelArg, sys};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::attention_reference::{DECODE_REL_L2_TOLERANCE, decode_f64, fp16_bits};
 use super::quant_reference::{rel_l2, xs};
-use super::{ATT_SPLITS, ATT_SPLITS_1, Gpu, cfg, load_pascal_module};
+use super::{ATT_SPLITS, ATT_SPLITS_1, Gpu, cfg, check_pascal_decode_kernel, decode_shared, grouped_decode_kernel, load_pascal_module};
+
+pub(super) const KV_LENGTHS: [usize; 9] = [1, 31, 32, 33, 128, 256, 512, 1024, 4096];
 
 #[test]
 #[ignore = "requires real SM 6.1 hardware and the RS03-A cubin cache"]
@@ -31,12 +35,8 @@ fn rs03_e_checks_fp16_kv_and_decode() -> anyhow::Result<()> {
         eprintln!("RS03-E: {name} shared memory: {stat} B static, {dynamic} B dynamic, {max_dynamic} B max dynamic");
     }
     let store = &fns["kv_store"];
-    let merge = &fns["attn_merge"];
     let hd = HD as i32;
     let row_width = STRIDE as i32;
-    let null = 0u64;
-    let zero = 0i32;
-    let nt = 1i32;
 
     for extreme in [false, true] {
         let count = POSITIONS * STRIDE;
@@ -81,13 +81,8 @@ fn rs03_e_checks_fp16_kv_and_decode() -> anyhow::Result<()> {
         }
         eprintln!("RS03-E: kv_store {POSITIONS} positions bit-exact, trailing canary intact, extreme={extreme}");
 
-        for (name, nh, group, splits, threshold) in [
-            ("attn_decode_256", NKV, 1, ATT_SPLITS_1, i32::MAX),
-            ("attn_decode_gqa_256", 16, 8, ATT_SPLITS, 0),
-        ] {
-            let decode = &fns[name];
-            let (heads, kv_heads) = (nh as i32, NKV as i32);
-            let parts_per_token = (nh * ATT_SPLITS * (HD + 2)) as i32;
+        for (nh, grouped) in [(NKV, false), (16, true)] {
+            let probe = DecodeProbe { hd: HD, nh, nkv: NKV, scale: SCALE };
             let mut q = xs(nh * HD + 3).split_off(3);
             if extreme {
                 for (h, qh) in q.chunks_exact_mut(HD).enumerate() {
@@ -95,49 +90,162 @@ fn rs03_e_checks_fp16_kv_and_decode() -> anyhow::Result<()> {
                 }
             }
             let dq = stream.clone_htod(q.as_slice())?;
-            let no_parts = vec![f32::NAN; parts_per_token as usize];
-            let no_output = vec![f32::NAN; nh * HD];
             for n in [1usize, 17, 33, 529, POSITIONS] {
-                let step = [(n - 1) as i32, 0];
-                let dstep = stream.clone_htod(&step[..])?;
-                let mut part = stream.clone_htod(no_parts.as_slice())?;
-                let mut output = stream.clone_htod(no_output.as_slice())?;
-                let mut launch = stream.launch_builder(decode);
-                launch.arg(&dq).arg(&dk).arg(&dv).arg(&mut part).arg(&dstep)
-                    .arg(&heads).arg(&kv_heads).arg(&hd).arg(&SCALE).arg(&threshold)
-                    .arg(&parts_per_token).arg(&nt).arg(&null).arg(&zero).arg(&null).arg(&zero).arg(&null);
-                // SAFETY: one token, cache prefix <= POSITIONS, one partial per head and split.
-                unsafe { launch.launch(cfg(((nh / group) as u32, splits as u32), 256, DECODE_DYNAMIC)) }
-                    .with_context(|| format!("launch {name} at prefix {n}"))?;
-
-                let (ns, ns1) = (ATT_SPLITS as i32, ATT_SPLITS_1 as i32);
-                let mut launch = stream.launch_builder(merge);
-                launch.arg(&part).arg(&null).arg(&mut output).arg(&hd).arg(&ns)
-                    .arg(&dstep).arg(&ns1).arg(&threshold).arg(&null).arg(&null);
-                // SAFETY: the merge uses the same split layout, threshold and token count as decode.
-                unsafe { launch.launch(cfg((nh as u32, 1), 256, 0)) }.context("launch attn_merge")?;
-                stream.synchronize().with_context(|| format!("synchronize {name} and attn_merge at prefix {n}"))?;
-
-                let per_split = n.div_ceil(splits).max(16);
-                let partials = stream.clone_dtoh(&part)?;
-                for (i, pp) in partials.chunks_exact(HD + 2).take(nh * splits).enumerate() {
-                    let split = i % splits;
-                    if split * per_split < n {
-                        anyhow::ensure!(pp.iter().all(|x| x.is_finite()) && pp[HD + 1] > 0.0,
-                            "{name} prefix {n} head {} split {split}: invalid active partial", i / splits);
-                    } else {
-                        anyhow::ensure!(pp[HD] == f32::NEG_INFINITY && pp[HD + 1] == 0.0 && pp[..HD].iter().all(|&x| x == 0.0),
-                            "{name} prefix {n} head {} split {split}: invalid empty partial", i / splits);
-                    }
-                }
-
-                let got = stream.clone_dtoh(&output)?;
+                let got = probe.run(&stream, &fns, n, grouped, &dq, &dk, &dv, None)?;
                 let want = decode_f64(&q, &kh[..n * STRIDE], &vh[..n * STRIDE], NKV, HD, SCALE);
-                anyhow::ensure!(got.iter().chain(&want).all(|x| x.is_finite()), "{name} prefix {n}: non-finite attention output");
+                anyhow::ensure!(got.iter().chain(&want).all(|x| x.is_finite()), "RS03-E prefix {n}: non-finite attention output");
                 let err = rel_l2(&got, &want);
                 anyhow::ensure!(err <= DECODE_REL_L2_TOLERANCE,
-                    "{name} prefix {n} extreme={extreme}: relative L2 error {err:.3e}");
-                eprintln!("RS03-E: {name} + attn_merge prefix {n}, {splits} splits, extreme={extreme}, relative L2 error {err:.3e}");
+                    "RS03-E prefix {n} grouped={grouped} extreme={extreme}: relative L2 error {err:.3e}");
+                eprintln!("RS03-E: decode + merge prefix {n}, grouped={grouped}, extreme={extreme}, relative L2 error {err:.3e}");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct DecodeProbe {
+    pub(super) hd: usize,
+    pub(super) nh: usize,
+    pub(super) nkv: usize,
+    pub(super) scale: f32,
+}
+
+impl DecodeProbe {
+    fn kernel(&self, grouped: bool) -> (String, usize) {
+        if grouped {
+            grouped_decode_kernel(self.hd, self.nh / self.nkv, self.hd == 128)
+        } else {
+            (format!("attn_decode_{}", self.hd), decode_shared(self.hd))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run(
+        &self, stream: &Arc<CudaStream>, functions: &HashMap<String, CudaFunction>, n: usize, grouped: bool,
+        q: &CudaSlice<f32>, k: &CudaSlice<u16>, v: &CudaSlice<u16>, gate: Option<&CudaSlice<f32>>,
+    ) -> anyhow::Result<Vec<f32>> {
+        let Self { hd, nh, nkv, scale } = *self;
+        super::check_pascal_attention_geometry(nh, nkv, hd)?;
+        ensure!((1..=4097).contains(&n) && q.len() == nh * hd && k.len() >= n * nkv * hd
+            && v.len() >= n * nkv * hd && gate.is_none_or(|g| g.len() >= 2 * nh * hd), "invalid decode test buffers");
+        let (name, shared) = self.kernel(grouped);
+        let label = || format!("{name} prefix {n} Q/KV={nh}/{nkv}");
+        let (blocks, splits, threshold) = if grouped { (nkv, ATT_SPLITS, 0) } else { (nh, ATT_SPLITS_1, i32::MAX) };
+        let pz = (nh * ATT_SPLITS * (hd + 2)) as i32;
+        let (nh_arg, nkv_arg, hd_arg, ns, ns1) = (nh as i32, nkv as i32, hd as i32, ATT_SPLITS as i32, ATT_SPLITS_1 as i32);
+        let (null, zero, nt) = (0u64, 0i32, 1i32);
+        let step = [(n - 1) as i32, 0x1234];
+        let dstep = stream.clone_htod(&step)?;
+        let canary = f32::from_bits(0x7fc0_2468);
+        let mut part = stream.clone_htod(&vec![canary; pz as usize + 1])?;
+        let mut out = stream.clone_htod(&vec![canary; q.len() + 1])?;
+        let mut launch = stream.launch_builder(&functions[&name]);
+        launch.arg(q).arg(k).arg(v).arg(&mut part).arg(&dstep)
+            .arg(&nh_arg).arg(&nkv_arg).arg(&hd_arg).arg(&scale).arg(&threshold)
+            .arg(&pz).arg(&nt).arg(&null).arg(&zero).arg(&null).arg(&zero).arg(&null);
+        // SAFETY: one token, two aligned FP16 caches and enough partials for the selected geometry.
+        unsafe { launch.launch(cfg((blocks as u32, splits as u32), 256, shared as u32)) }.with_context(label)?;
+
+        let mut launch = stream.launch_builder(&functions["attn_merge"]);
+        launch.arg(&part);
+        if let Some(gate) = gate {
+            launch.arg(gate);
+        } else {
+            launch.arg(&null);
+        }
+        launch.arg(&mut out).arg(&hd_arg).arg(&ns).arg(&dstep).arg(&ns1).arg(&threshold).arg(&null).arg(&null);
+        // SAFETY: merge consumes the same split layout and one gate pair per output component.
+        unsafe { launch.launch(cfg((nh as u32, 1), 256, 0)) }.context("launch attn_merge")?;
+        let mut got = stream.clone_dtoh(&out)?;
+        let partials = stream.clone_dtoh(&part)?;
+        let per_split = n.div_ceil(splits).max(16);
+        let (used, unused) = partials.split_at(nh * splits * (hd + 2));
+        for (i, pp) in used.chunks_exact(hd + 2).enumerate() {
+            let split = i % splits;
+            if split * per_split < n {
+                ensure!(pp.iter().all(|x| x.is_finite()) && pp[hd + 1] > 0.0,
+                    "{}: invalid active partial at head {} split {split}", label(), i / splits);
+            } else {
+                ensure!(pp[hd] == f32::NEG_INFINITY && pp[hd + 1] == 0.0 && pp[..hd].iter().all(|&x| x == 0.0),
+                    "{}: invalid empty partial at head {} split {split}", label(), i / splits);
+            }
+        }
+        ensure!(got.pop().is_some_and(|v| v.to_bits() == canary.to_bits())
+            && unused.iter().all(|v| v.to_bits() == canary.to_bits())
+            && stream.clone_dtoh(&dstep)? == step,
+            "{}: modified a canary, unused partials or step", label());
+        ensure!(got.iter().all(|v| v.is_finite()), "{}: non-finite decode output", label());
+        Ok(got)
+    }
+}
+
+pub(super) fn gated_decode_reference(q: &[f32], k: &[u16], v: &[u16], probe: &DecodeProbe, gate: &[f32]) -> Vec<f32> {
+    let hd = probe.hd;
+    let mut out = decode_f64(q, k, v, probe.nkv, hd, probe.scale);
+    for (head, values) in out.chunks_exact_mut(hd).enumerate() {
+        for (d, val) in values.iter_mut().enumerate() {
+            let x = f64::from(gate[head * 2 * hd + hd + d]);
+            *val = (f64::from(*val) / (1.0 + (-x).exp())) as f32;
+        }
+    }
+    out
+}
+
+#[test]
+#[ignore = "requires real SM 6.1 hardware and the RS03-A cubin cache"]
+fn rs06_h_checks_decode_geometry_matrix() -> anyhow::Result<()> {
+    use sys::CUdevice_attribute as DeviceAttr;
+
+    ensure!(!super::llama_numerics() && super::nvrtc::extra_opts().is_empty(),
+        "RS06-H decode requires default numerics and no extra NVRTC options");
+    let (ctx, functions, cache_hit) = load_pascal_module(0)?;
+    ensure!(cache_hit, "run the Pascal module load test with this cache first");
+    let stream = ctx.new_stream()?;
+    let limit = ctx.attribute(DeviceAttr::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)? as usize;
+    check_pascal_decode_kernel(&functions, limit, "attn_merge", 0)?;
+    for hd in [64, 128, 256] {
+        let nkv = 2;
+        let kv_stride = nkv * hd;
+        let count = KV_LENGTHS.last().unwrap() * kv_stride;
+        let k = fp16_bits(&xs(count));
+        let v = fp16_bits(&xs(count + 5)[5..]);
+        for group in [1, 2, 4, 8] {
+            let nh = nkv * group;
+            let probe = DecodeProbe { hd, nh, nkv, scale: 1.0 / (hd as f32).sqrt() };
+            let q = xs(nh * hd + 3).split_off(3);
+            let mut gate = xs(2 * q.len() + 7).split_off(7);
+            for head in gate.chunks_exact_mut(2 * hd) {
+                head[..hd].fill(f32::NAN);
+            }
+            let dq = stream.clone_htod(&q)?;
+            let dgate = stream.clone_htod(&gate)?;
+            for grouped in [false, true] {
+                let (name, shared) = probe.kernel(grouped);
+                check_pascal_decode_kernel(&functions, limit, &name, shared)?;
+            }
+            for n in KV_LENGTHS {
+                let end = n * kv_stride;
+                let want = gated_decode_reference(&q, &k[..end], &v[..end], &probe, &gate);
+                // A contribution from the first future row must fail the finite/reference checks.
+                let cache = |kv: &[u16]| {
+                    let mut rows = kv[..end].to_vec();
+                    rows.resize(end + kv_stride, 0x7e00);
+                    stream.clone_htod(&rows)
+                };
+                let dk = cache(&k)?;
+                let dv = cache(&v)?;
+                for grouped in [false, true] {
+                    let got = probe.run(&stream, &functions, n, grouped, &dq, &dk, &dv, Some(&dgate))?;
+                    let mut worst = 0.0_f32;
+                    for (h, (actual, expected)) in got.chunks_exact(hd).zip(want.chunks_exact(hd)).enumerate() {
+                        let err = rel_l2(actual, expected);
+                        ensure!(err <= DECODE_REL_L2_TOLERANCE,
+                            "HD={hd} G={group} prefix {n}, grouped={grouped} head {h}: relative L2 {err:e}");
+                        worst = worst.max(err);
+                    }
+                    eprintln!("RS06-H HD={hd} G={group} prefix {n}, grouped={grouped}: max head relative L2 {worst:.3e}");
+                }
             }
         }
     }
