@@ -134,7 +134,11 @@ isolated() {
   kernel attention "$prefill::rs05_b_bonsai_attention_dispatch"
   kernel attention "$prefill::rs06_h_checks_bonsai_dispatch_extended_context"
   kernel attention "$prefill::rs06_h_checks_prefill_then_decode"
+  kernel prefill "$prefill::pascal_prefill_additional_kv_heads"
   kernel prefill "$prefill::pascal_attention_16_4"
+  if [[ $group == attention-16-4 ]]; then
+    kernel attention-16-4 "$prefill::pascal_attention_16_4"
+  fi
 }
 safety() {
   local tool=$1

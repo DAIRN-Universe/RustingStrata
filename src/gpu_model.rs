@@ -874,6 +874,7 @@ impl<'a> GpuModel<'a> {
             .saturating_add(pascal::kv_bytes(m, ctx)).saturating_add(pascal::recurrent_bytes(m));
         pascal::check_vram_budget(free0, total0, required, ctx, "pre-load")?;
         let mut model = Self::load(m, gpu, ctx, chunk, vram_margin, 0)?;
+        pascal::check_decode_buffers(&model)?;
         let (free, total) = model.gpu.mem_info()?;
         pascal::check_vram_budget(free, total, vram_margin, ctx, "loaded")?;
         model.short = 1;

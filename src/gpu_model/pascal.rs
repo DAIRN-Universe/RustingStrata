@@ -1,6 +1,6 @@
 use super::{GpuModel, LayerKind, Mixer, Model};
 use anyhow::{Context, ensure};
-use crate::cuda::{PASCAL_MAX_CHUNK, PASCAL_MAX_CONTEXT, check_pascal_decode_geometry, check_pascal_q2_width};
+use crate::cuda::{PASCAL_MAX_CHUNK, PASCAL_MAX_CONTEXT, check_pascal_decode_admission, check_pascal_prefill_admission, check_pascal_q2_width, pascal_decode_partials};
 use crate::quant::GgmlType;
 
 /// Check the complete model path before opening CUDA or allocating model buffers.
@@ -16,7 +16,8 @@ pub(super) fn check_model(m: &Model<'_>, ctx: usize, chunk: usize) -> anyhow::Re
         && c.n_nextn == 0 && c.eagle3.is_none() && c.dflash.is_none() && m.draft_model.is_none() && m.loras.is_empty()
         && m.w.aux_g.is_none() && m.w.built.is_empty(),
         "experimental Pascal CUDA does not support attention extensions, adapters or drafts");
-    check_pascal_decode_geometry(c.n_head, c.n_head_kv, c.head_dim)?;
+    check_pascal_decode_admission(c.n_head, c.n_head_kv, c.head_dim)?;
+    check_pascal_prefill_admission(c.n_head, c.n_head_kv, c.head_dim)?;
     if let Some(value_dim) = g.meta.get(&format!("{}.attention.value_length", c.arch)) {
         ensure!(value_dim.as_u64() == Some(c.head_dim as u64),
             "experimental Pascal CUDA requires equal key and value head widths");
@@ -69,6 +70,22 @@ fn check_dense_model(m: &Model<'_>) -> anyhow::Result<usize> {
 pub(super) fn kv_bytes(m: &Model<'_>, ctx: usize) -> usize {
     let attn_layers = m.cfg.layers.iter().filter(|&&k| k == LayerKind::Attn).count();
     attn_layers.saturating_mul(2 * m.cfg.n_head_kv * m.cfg.head_dim * std::mem::size_of::<u16>() * ctx)
+}
+
+/// Check the decode slab before its addresses are passed to the CUDA ABI.
+pub(super) fn check_decode_buffers(model: &GpuModel<'_>) -> anyhow::Result<()> {
+    let c = &model.m.cfg;
+    let partials = pascal_decode_partials(c.n_head, c.n_head_kv, c.head_dim)? as usize;
+    let (q, kv) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
+    for (name, elements) in [
+        ("q", q), ("qg", 2 * q), ("att", q), ("attp", partials),
+        ("kraw", kv), ("k", kv), ("v", kv),
+    ] {
+        ensure!(model.bufs.get(name).is_some_and(|buf| buf.len() >= elements * size_of::<f32>()),
+            "Pascal decode scratch buffer {name} is too small for {elements} elements");
+    }
+    ensure!(model.step_buf.len() >= 2 * size_of::<i32>(), "Pascal decode requires a two-int step buffer");
+    Ok(())
 }
 
 /// Verify that free VRAM stays at or above `required_free` bytes.
@@ -609,10 +626,15 @@ mod tests {
                 assert!(error.contains(if hd == 512 { "unsupported" } else { "model decode is unvalidated" }), "{error}");
             }
             model.cfg.head_dim = 256;
-            for nkv in [0, 3, 8] {
+            for nkv in [0, 3, 9] {
                 model.cfg.n_head_kv = nkv;
                 assert!(check_model(&model, 256, 32).unwrap_err().to_string().contains("attention head counts"));
             }
+            model.cfg.n_head = 16;
+            model.cfg.n_head_kv = 4;
+            let error = check_model(&model, 256, 32).unwrap_err().to_string();
+            assert!(error.contains("Q/KV=16/4") && error.contains("model decode is unvalidated"), "{error}");
+            model.cfg.n_head = 8;
             model.cfg.n_head_kv = 2;
             for n_rot in [0, 63, 258] {
                 model.cfg.n_rot = n_rot;

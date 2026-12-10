@@ -126,13 +126,12 @@ impl DecodeProbe {
         q: &CudaSlice<f32>, k: &CudaSlice<u16>, v: &CudaSlice<u16>, gate: Option<&CudaSlice<f32>>,
     ) -> anyhow::Result<Vec<f32>> {
         let Self { hd, nh, nkv, scale } = *self;
-        super::check_pascal_attention_geometry(nh, nkv, hd)?;
+        let pz = super::pascal_decode_partials(nh, nkv, hd)?;
         ensure!((1..=4097).contains(&n) && q.len() == nh * hd && k.len() >= n * nkv * hd
             && v.len() >= n * nkv * hd && gate.is_none_or(|g| g.len() >= 2 * nh * hd), "invalid decode test buffers");
         let (name, shared) = self.kernel(grouped);
         let label = || format!("{name} prefix {n} Q/KV={nh}/{nkv}");
         let (blocks, splits, threshold) = if grouped { (nkv, ATT_SPLITS, 0) } else { (nh, ATT_SPLITS_1, i32::MAX) };
-        let pz = (nh * ATT_SPLITS * (hd + 2)) as i32;
         let (nh_arg, nkv_arg, hd_arg, ns, ns1) = (nh as i32, nkv as i32, hd as i32, ATT_SPLITS as i32, ATT_SPLITS_1 as i32);
         let (null, zero, nt) = (0u64, 0i32, 1i32);
         let step = [(n - 1) as i32, 0x1234];
@@ -192,6 +191,16 @@ pub(super) fn gated_decode_reference(q: &[f32], k: &[u16], v: &[u16], probe: &De
     out
 }
 
+/// Keep all KV rows and heads distinguishable at multi-million-element extents.
+pub(super) fn distinct_kv(count: usize, mut seed: u32) -> Vec<f32> {
+    (0..count).map(|_| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed >> 16) as f32 / 32_768.0 - 1.0
+    }).collect()
+}
+
 #[test]
 #[ignore = "requires real SM 6.1 hardware and the RS03-A cubin cache"]
 fn rs06_h_checks_decode_geometry_matrix() -> anyhow::Result<()> {
@@ -204,47 +213,51 @@ fn rs06_h_checks_decode_geometry_matrix() -> anyhow::Result<()> {
     let stream = ctx.new_stream()?;
     let limit = ctx.attribute(DeviceAttr::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)? as usize;
     check_pascal_decode_kernel(&functions, limit, "attn_merge", 0)?;
-    for hd in [64, 128, 256] {
-        let nkv = 2;
-        let kv_stride = nkv * hd;
-        let count = KV_LENGTHS.last().unwrap() * kv_stride;
-        let k = fp16_bits(&xs(count));
-        let v = fp16_bits(&xs(count + 5)[5..]);
-        for group in [1, 2, 4, 8] {
-            let nh = nkv * group;
-            let probe = DecodeProbe { hd, nh, nkv, scale: 1.0 / (hd as f32).sqrt() };
-            let q = xs(nh * hd + 3).split_off(3);
-            let mut gate = xs(2 * q.len() + 7).split_off(7);
-            for head in gate.chunks_exact_mut(2 * hd) {
-                head[..hd].fill(f32::NAN);
-            }
-            let dq = stream.clone_htod(&q)?;
-            let dgate = stream.clone_htod(&gate)?;
-            for grouped in [false, true] {
-                let (name, shared) = probe.kernel(grouped);
-                check_pascal_decode_kernel(&functions, limit, &name, shared)?;
-            }
-            for n in KV_LENGTHS {
-                let end = n * kv_stride;
-                let want = gated_decode_reference(&q, &k[..end], &v[..end], &probe, &gate);
-                // A contribution from the first future row must fail the finite/reference checks.
-                let cache = |kv: &[u16]| {
-                    let mut rows = kv[..end].to_vec();
-                    rows.resize(end + kv_stride, 0x7e00);
-                    stream.clone_htod(&rows)
-                };
-                let dk = cache(&k)?;
-                let dv = cache(&v)?;
+    for nkv in [2, 4, 1, 8] {
+        for hd in [256, 64, 128] {
+            let kv_stride = nkv * hd;
+            let count = KV_LENGTHS.last().unwrap() * kv_stride;
+            let (k, v) = if nkv == 2 {
+                (fp16_bits(&xs(count)), fp16_bits(&xs(count + 5)[5..]))
+            } else {
+                (fp16_bits(&distinct_kv(count, 7)), fp16_bits(&distinct_kv(count, 13)))
+            };
+            for group in super::PASCAL_GQA_GROUPS {
+                let nh = nkv * group;
+                let probe = DecodeProbe { hd, nh, nkv, scale: 1.0 / (hd as f32).sqrt() };
+                let q = xs(nh * hd + 3).split_off(3);
+                let mut gate = xs(2 * q.len() + 7).split_off(7);
+                for head in gate.chunks_exact_mut(2 * hd) {
+                    head[..hd].fill(f32::NAN);
+                }
+                let dq = stream.clone_htod(&q)?;
+                let dgate = stream.clone_htod(&gate)?;
                 for grouped in [false, true] {
-                    let got = probe.run(&stream, &functions, n, grouped, &dq, &dk, &dv, Some(&dgate))?;
-                    let mut worst = 0.0_f32;
-                    for (h, (actual, expected)) in got.chunks_exact(hd).zip(want.chunks_exact(hd)).enumerate() {
-                        let err = rel_l2(actual, expected);
-                        ensure!(err <= DECODE_REL_L2_TOLERANCE,
-                            "HD={hd} G={group} prefix {n}, grouped={grouped} head {h}: relative L2 {err:e}");
-                        worst = worst.max(err);
+                    let (name, shared) = probe.kernel(grouped);
+                    check_pascal_decode_kernel(&functions, limit, &name, shared)?;
+                }
+                for n in KV_LENGTHS {
+                    let end = n * kv_stride;
+                    let want = gated_decode_reference(&q, &k[..end], &v[..end], &probe, &gate);
+                    // A contribution from the first future row must fail the finite/reference checks.
+                    let cache = |kv: &[u16]| {
+                        let mut rows = kv[..end].to_vec();
+                        rows.resize(end + kv_stride, 0x7e00);
+                        stream.clone_htod(&rows)
+                    };
+                    let dk = cache(&k)?;
+                    let dv = cache(&v)?;
+                    for grouped in [false, true] {
+                        let got = probe.run(&stream, &functions, n, grouped, &dq, &dk, &dv, Some(&dgate))?;
+                        let mut worst = 0.0_f32;
+                        for (h, (actual, expected)) in got.chunks_exact(hd).zip(want.chunks_exact(hd)).enumerate() {
+                            let err = rel_l2(actual, expected);
+                            ensure!(err <= DECODE_REL_L2_TOLERANCE,
+                                "HD={hd} Q/KV={nh}/{nkv} G={group} prefix {n}, grouped={grouped} head {h}: relative L2 {err:e}");
+                            worst = worst.max(err);
+                        }
+                        eprintln!("RS06-H HD={hd} Q/KV={nh}/{nkv} G={group} prefix {n}, grouped={grouped}: max head relative L2 {worst:.3e}");
                     }
-                    eprintln!("RS06-H HD={hd} G={group} prefix {n}, grouped={grouped}: max head relative L2 {worst:.3e}");
                 }
             }
         }

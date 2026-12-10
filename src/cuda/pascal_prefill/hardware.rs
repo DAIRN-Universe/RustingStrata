@@ -7,7 +7,7 @@ use super::TILES;
 use super::launch::{Options, Request, prefill};
 use crate::cuda::attention_reference::{DECODE_REL_L2_TOLERANCE, decode_f64, fp16_bits};
 use crate::cuda::quant_reference::{rel_l2, xs};
-use crate::cuda::pascal_attention_test::{DecodeProbe, KV_LENGTHS, gated_decode_reference};
+use crate::cuda::pascal_attention_test::{DecodeProbe, KV_LENGTHS, distinct_kv, gated_decode_reference};
 use crate::cuda::{ATT_SPLITS, ATT_SPLITS_1, Gpu, PASCAL_MAX_CHUNK, load_pascal_module};
 
 #[test]
@@ -72,6 +72,30 @@ fn rs06_h_checks_prefill_then_decode() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires SM 6.1 and a warm Pascal cubin cache"]
+fn pascal_prefill_additional_kv_heads() -> anyhow::Result<()> {
+    let (ctx, functions, cache_hit) = load_pascal_module(0)?;
+    ensure!(cache_hit, "run the Pascal module load test with this cache first");
+    let stream = ctx.new_stream()?;
+    for nkv in [1, 4, 8] {
+        for tile in TILES {
+            for group in crate::cuda::PASCAL_GQA_GROUPS {
+                let nh = nkv * group;
+                // The focused 16/4 regression covers this configuration, including these boundaries.
+                if (nh, nkv) == (16, 4) { continue; }
+                for (start, queries) in [(0, 65), (31, 33), (4093, 2)] {
+                    let request = Request { start, queries, nh, nkv, hd: tile.hd,
+                        scale: 1.0 / (tile.hd as f32).sqrt() };
+                    check_case(&stream, &functions, request, true, false, true)
+                        .with_context(|| format!("HD={} Q/KV={nh}/{nkv} start={start} T={queries}", tile.hd))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires SM 6.1 and a warm Pascal cubin cache"]
 fn pascal_tiled_sanitizer() -> anyhow::Result<()> {
     let (ctx, functions, cache_hit) = load_pascal_module(0)?;
     ensure!(cache_hit, "run the Pascal module load test with this cache first");
@@ -83,6 +107,9 @@ fn pascal_tiled_sanitizer() -> anyhow::Result<()> {
             (8, 2, 31, 33, true),
             (8, 2, 4063, 32, true),
             (16, 2, 31, 33, true),
+            (1, 1, 31, 2, false),
+            (16, 4, 4093, 2, true),
+            (64, 8, 31, 2, true),
         ] {
             let request = Request {
                 start, queries, nh, nkv, hd: tile.hd,
@@ -102,13 +129,18 @@ fn pascal_attention_16_4() -> anyhow::Result<()> {
     ensure!(cache_hit, "run the Pascal module load test with this cache first");
     let stream = ctx.new_stream()?;
     // Low-level kernel coverage. Model admission still rejects this head pair.
-    for tile in TILES {
-        for (start, queries) in [(0, 65), (31, 33), (255, 2), (1023, 2), (2047, 2), (4094, 2)] {
+    // Start with the candidate 9B head width. Exercise decode through the test
+    // harness, including a KV append at row 4095 and a separate prefill ending there.
+    for tile in TILES.iter().rev() {
+        for (start, queries, decode_next) in [
+            (0, 65, true), (31, 33, true), (255, 2, true), (1023, 2, true),
+            (2047, 2, true), (4093, 2, true), (4094, 2, false),
+        ] {
             let request = Request {
                 start, queries, nh: 16, nkv: 4, hd: tile.hd,
                 scale: 1.0 / (tile.hd as f32).sqrt(),
             };
-            check_case(&stream, &functions, request, true, false, false)
+            check_case(&stream, &functions, request, true, false, decode_next)
                 .with_context(|| format!("HD={} 16/4 start={start} T={queries}", tile.hd))?;
         }
     }
@@ -125,8 +157,11 @@ fn check_case(
     let output_count = queries * q_stride;
     let kv_count = (start + queries) * kv_stride;
     let mut q = xs(output_count);
-    let mut k = xs(kv_count + 3).split_off(3);
-    let mut v = xs(kv_count + 5).split_off(5);
+    let (mut k, mut v) = if nkv == 2 {
+        (xs(kv_count + 3).split_off(3), xs(kv_count + 5).split_off(5))
+    } else {
+        (distinct_kv(kv_count, 7), distinct_kv(kv_count, 13))
+    };
     if start == 0 && queries == 2 {
         v.fill(0.0);
     }
@@ -322,7 +357,7 @@ fn check_case(
             }
         }
     }
-    eprintln!("RS04-B: HD={hd} G={} start={start} T={queries} gate={gated} extreme={extreme}: worst head relative L2 {worst_rel:.3e}, max abs {max_abs:.3e}", nh / nkv);
+    eprintln!("RS04-B: HD={hd} Q/KV={nh}/{nkv} G={} start={start} T={queries} gate={gated} extreme={extreme}: worst head relative L2 {worst_rel:.3e}, max abs {max_abs:.3e}", nh / nkv);
     Ok(())
 }
 

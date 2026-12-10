@@ -952,20 +952,42 @@ pub(crate) fn check_pascal_q2_width(cols: usize) -> anyhow::Result<()> {
 pub(crate) const PASCAL_MAX_CONTEXT: usize = 4096;
 pub(crate) const PASCAL_MAX_CHUNK: usize = 32;
 
+// The candidate envelope keeps model positions, FP16 KV row offsets and single-token
+// partial strides bounded. The kernels index KV heads directly and do not require two heads.
+const PASCAL_MAX_KV_HEADS: usize = 8;
+const PASCAL_GQA_GROUPS: [usize; 4] = [1, 2, 4, 8];
+
 fn check_pascal_attention_geometry(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
     anyhow::ensure!(pascal_prefill::TILES.iter().any(|tile| tile.hd == hd),
         "unsupported SM 6.1 attention head dimension {hd}");
-    anyhow::ensure!(nkv == 2 && matches!(nh, 2 | 4 | 8 | 16),
+    anyhow::ensure!(nh > 0 && (1..=PASCAL_MAX_KV_HEADS).contains(&nkv) && nh.is_multiple_of(nkv),
         "unsupported SM 6.1 attention head counts {nh}/{nkv}");
+    anyhow::ensure!(PASCAL_GQA_GROUPS.contains(&(nh / nkv)),
+        "unsupported SM 6.1 attention head counts {nh}/{nkv}: GQA ratio must be 1, 2, 4 or 8");
     Ok(())
 }
 
-pub(crate) fn check_pascal_decode_geometry(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
+pub(crate) fn check_pascal_prefill_admission(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
     check_pascal_attention_geometry(nh, nkv, hd)?;
-    // RS05-B validates this dispatch through the backend. Kernel evidence alone does not add entries here.
-    anyhow::ensure!(matches!((hd, nh, nkv), (256, 8, 2)),
-        "SM 6.1 HD={hd}, Q/KV={nh}/{nkv}: tiled prefill is validated, model decode is unvalidated");
+    // RS04-C validated this prefill family on Lenovo with two KV heads.
+    anyhow::ensure!(nkv == 2, "SM 6.1 HD={hd}, Q/KV={nh}/{nkv}: model prefill is unvalidated");
     Ok(())
+}
+
+pub(crate) fn check_pascal_decode_admission(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
+    check_pascal_attention_geometry(nh, nkv, hd)?;
+    // RS05 validates this geometry through the gated, one-head model dispatch.
+    anyhow::ensure!((hd, nh, nkv) == (256, 8, 2),
+        "SM 6.1 HD={hd}, Q/KV={nh}/{nkv}: model decode is unvalidated");
+    Ok(())
+}
+
+// Single-token decode allocates room for the larger split layout even when the
+// admitted one-head path writes and merges only ATT_SPLITS_1 splits per head.
+pub(crate) fn pascal_decode_partials(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<i32> {
+    check_pascal_attention_geometry(nh, nkv, hd)?;
+    // The candidate envelope bounds nh to 64 and hd to 256.
+    i32::try_from(nh * ATT_SPLITS * (hd + 2)).context("Pascal decode partial stride exceeds the kernel ABI")
 }
 
 fn decode_shared(hd: usize) -> usize { 8 * hd * 4 }
@@ -987,7 +1009,9 @@ fn check_pascal_decode_kernel(fns: &HashMap<String, CudaFunction>, limit: usize,
     let max_threads = f.get_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?;
     anyhow::ensure!(stat + dynamic <= limit && dynamic as i32 <= max_dynamic && max_threads >= 256,
         "Pascal {name}: {stat} B static + {dynamic} B dynamic exceeds {limit} B device or {max_dynamic} B function limit, or fewer than 256 threads ({max_threads})");
-    crate::say!("Pascal {name}: {stat} B static + {dynamic} B dynamic, {max_threads} max threads");
+    let registers = f.get_attribute(Attr::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
+    let local = f.get_attribute(Attr::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+    crate::say!("Pascal {name}: {stat} B static + {dynamic} B dynamic, {max_threads} max threads, {registers} registers, {local} B local/thread");
     Ok(())
 }
 
@@ -1428,7 +1452,7 @@ impl Gpu {
     fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
         let gq_min = if self.pascal {
-            check_pascal_decode_geometry(nh, nkv, hd)?;
+            check_pascal_decode_admission(nh, nkv, hd)?;
             anyhow::ensure!(nt == 1 && qg != 0 && scale.is_finite() && ns1 == ATT_SPLITS_1
                 && xq == 0 && sel == 0 && sst == 0 && sink == 0 && win == 0 && kvt == 0,
                 "experimental Pascal CUDA requires single-token gated dense decode");
@@ -1438,7 +1462,11 @@ impl Gpu {
         let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
         // Rows of several sequences (kvt, `attn_rows`) run the GQA kernel with the caller's split count.
         let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
-        let pz = (nh * ns * (hd + 2)) as i32;  // a token's partials, as attn_merge strides them
+        let pz = if self.pascal {
+            pascal_decode_partials(nh, nkv, hd)?
+        } else {
+            (nh * ns * (hd + 2)) as i32
+        }; // A token's partials, as attn_merge strides them.
         // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
         if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, decode_shared(hd) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
         // attn_decode_gqa with the f16 cache at head_dim 128 or 256 also holds 2 chunks of K and V for its cp.async,
@@ -3140,26 +3168,37 @@ mod tests {
 
     #[test]
     fn rs06_h_checks_pascal_attention_policy_and_decode_resources() {
-        use super::{check_pascal_attention_geometry, check_pascal_decode_geometry, decode_shared, grouped_decode_kernel};
+        use super::{PASCAL_GQA_GROUPS, PASCAL_MAX_CONTEXT, PASCAL_SHARED_LIMIT,
+            check_pascal_attention_geometry, check_pascal_decode_admission, check_pascal_prefill_admission,
+            decode_shared, grouped_decode_kernel, pascal_decode_partials};
 
         for (hd, shared) in [(64, 2048), (128, 4096), (256, 8192)] {
             assert_eq!(decode_shared(hd), shared);
-            for group in [1, 2, 4, 8] {
-                let nh = 2 * group;
-                assert!(check_pascal_attention_geometry(nh, 2, hd).is_ok());
-                assert_eq!(check_pascal_decode_geometry(nh, 2, hd).is_ok(), hd == 256 && group == 4);
-                let (name, dynamic) = grouped_decode_kernel(hd, group, hd == 128);
-                let (expected, bytes) = match (hd, group) {
-                    (128, 4) => ("attn_decode_gqa4_128".to_string(), 20_480),
-                    (128, _) => ("attn_decode_gqa_128".to_string(), 36_864),
-                    _ => (format!("attn_decode_gqa_{hd}"), shared),
-                };
-                assert_eq!((name, dynamic), (expected, bytes));
+            for nkv in [1, 2, 4, 8] {
+                for group in PASCAL_GQA_GROUPS {
+                    let nh = nkv * group;
+                    assert!(check_pascal_attention_geometry(nh, nkv, hd).is_ok());
+                    assert_eq!(check_pascal_prefill_admission(nh, nkv, hd).is_ok(), nkv == 2);
+                    assert_eq!(check_pascal_decode_admission(nh, nkv, hd).is_ok(), (hd, nh, nkv) == (256, 8, 2));
+                    assert_eq!(pascal_decode_partials(nh, nkv, hd).unwrap() as usize,
+                        nh * super::ATT_SPLITS * (hd + 2));
+                    assert!(i32::try_from(PASCAL_MAX_CONTEXT * nkv * hd).is_ok());
+                    let (name, dynamic) = grouped_decode_kernel(hd, group, hd == 128);
+                    let (expected, bytes) = match (hd, group) {
+                        (128, 4) => ("attn_decode_gqa4_128".to_string(), 20_480),
+                        (128, _) => ("attn_decode_gqa_128".to_string(), 36_864),
+                        _ => (format!("attn_decode_gqa_{hd}"), shared),
+                    };
+                    assert_eq!((name, dynamic), (expected, bytes));
+                    assert!(dynamic < PASCAL_SHARED_LIMIT);
+                }
             }
         }
-        for (nh, nkv, hd) in [(0, 2, 256), (8, 0, 256), (8, 3, 256), (6, 2, 256), (8, 2, 512)] {
+        for (nh, nkv, hd) in [(0, 2, 256), (8, 0, 256), (8, 3, 256), (6, 2, 256),
+            (8, 2, 512), (9, 9, 256), (16, 1, 256), (usize::MAX, 1, 256)] {
             assert!(check_pascal_attention_geometry(nh, nkv, hd).is_err());
-            assert!(check_pascal_decode_geometry(nh, nkv, hd).is_err());
+            assert!(check_pascal_decode_admission(nh, nkv, hd).is_err());
+            assert!(check_pascal_prefill_admission(nh, nkv, hd).is_err());
         }
     }
 

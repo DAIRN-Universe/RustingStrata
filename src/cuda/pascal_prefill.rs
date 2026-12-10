@@ -97,7 +97,7 @@ pub(super) mod launch {
         pub(in crate::cuda) fn model_plan(self, lengths: Lengths, options: Options) -> anyhow::Result<Plan> {
             use crate::cuda::{PASCAL_MAX_CHUNK, PASCAL_MAX_CONTEXT};
 
-            crate::cuda::check_pascal_attention_geometry(self.nh, self.nkv, self.hd)?;
+            crate::cuda::check_pascal_prefill_admission(self.nh, self.nkv, self.hd)?;
             ensure!((1..=PASCAL_MAX_CHUNK).contains(&self.queries)
                 && self.start.checked_add(self.queries).is_some_and(|end| end <= PASCAL_MAX_CONTEXT),
                 "Pascal model prefill requires 1..={PASCAL_MAX_CHUNK} queries within {PASCAL_MAX_CONTEXT} rows");
@@ -109,11 +109,9 @@ pub(super) mod launch {
             ensure!(options.k_mode == 0 && options.v_mode == 0, "Pascal prefill requires FP16 K and V");
             ensure!(options.qm == 0 && options.mw == 0 && options.sink == 0 && options.win == 0,
                 "Pascal prefill supports dense causal attention without QSA, sinks or windows");
+            crate::cuda::check_pascal_attention_geometry(self.nh, self.nkv, self.hd)?;
             let tile = TILES.into_iter().find(|tile| tile.hd == self.hd)
-                .with_context(|| format!("unsupported Pascal prefill head dimension {}", self.hd))?;
-            ensure!(self.nh > 0 && self.nkv > 0 && self.nh % self.nkv == 0,
-                "invalid Pascal prefill head counts {}/{}", self.nh, self.nkv);
-            ensure!(self.nh <= 65_535, "Pascal prefill exceeds the CUDA grid.y limit");
+                .context("missing Pascal prefill tile")?;
             ensure!(self.scale.is_finite(), "Pascal prefill scale must be finite");
             if self.queries == 0 {
                 return Ok(None);
@@ -198,15 +196,23 @@ pub(super) mod launch {
     #[test]
     fn rs06_h_checks_model_prefill_dispatch_and_extents() -> anyhow::Result<()> {
         for (hd, shared) in [(64, 16_512), (128, 28_800), (256, 34_944)] {
-            let future = Request { start: 4064, queries: 32, nh: 16, nkv: 4, hd, scale: 1.0 };
-            let q = future.queries * future.nh * hd;
-            let kv = 4096 * future.nkv * hd;
-            let lengths = Lengths { q, out: q, k: kv, v: kv, gate: Some(2 * q), step: 2 };
-            let options = Options::default();
-            let plan = future.plan(lengths, options)?.context("missing 16/4 kernel plan")?;
-            assert_eq!(plan.nkv, 4);
-            assert_eq!(plan.config.shared_mem_bytes, shared);
-            assert!(future.model_plan(lengths, options).err().context("16/4 unexpectedly admitted")?.to_string().contains("head counts 16/4"));
+            for nkv in [1, 2, 4, 8] {
+                for group in crate::cuda::PASCAL_GQA_GROUPS {
+                    let nh = nkv * group;
+                    let request = Request { start: 4064, queries: 32, nh, nkv, hd, scale: 1.0 };
+                    let q = request.queries * nh * hd;
+                    let kv = 4096 * nkv * hd;
+                    let lengths = Lengths { q, out: q, k: kv, v: kv, gate: Some(2 * q), step: 2 };
+                    let options = Options::default();
+                    let plan = request.plan(lengths, options)?.context("missing candidate kernel plan")?;
+                    assert_eq!(plan.nkv, nkv as i32);
+                    assert_eq!(plan.config.grid_dim.1, nh as u32);
+                    assert_eq!(plan.config.shared_mem_bytes, shared);
+                    assert_eq!(plan.end, 4096);
+                    assert!(request.plan(Lengths { v: kv - 1, ..lengths }, options).is_err());
+                    assert_eq!(request.model_plan(lengths, options).is_ok(), nkv == 2);
+                }
+            }
             for nh in [2, 4, 8, 16] {
                 for ctx in [256, 512, 1024, 2048, 4096] {
                     let request = Request { start: ctx - 32, queries: 32, nh, nkv: 2, hd, scale: 1.0 };
