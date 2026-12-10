@@ -1,116 +1,445 @@
 #!/usr/bin/env bash
-# Pascal validation levels (see docs/pascal/RS-TEST.md). Usage: tools/pascal-test.sh fast|targeted|hardware|acceptance|rs06-h
-# Each step is one exact test (exactly one test must run) and its wall time is appended to $RS_TEST_LOG.
-# Hardware/acceptance levels need the Lenovo environment (RS05_B_GGUF, STRATA_NVRTC, STRATA_EXPERIMENTAL_PASCAL=1).
+# See docs/pascal/PASCAL-TEST-OPTIMIZATION.md.
 set -euo pipefail
-level=${1:?fast|targeted|hardware|acceptance|rs06-h}
-log=${RS_TEST_LOG:-rs-test-times.log}
-T="--locked"
+export LC_ALL=C
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+export RUSTFLAGS=${RUSTFLAGS:--C target-cpu=x86-64-v3}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/opt/rust/target/RustingStrata}
 
-run() { # run <label> <command...>
-  local label=$1; shift
-  local s=$SECONDS
-  "$@"
-  printf '%s\t%ss\n' "$label" "$((SECONDS - s))" | tee -a "$log"
+usage() {
+  cat <<'HELP'
+Usage: tools/pascal-test.sh L1|L2|L3|L4|L5 [options]
+  --group NAME         Select a kernel group (default: all)
+  --sanitizer TOOL     L3 only: racecheck, memcheck, synccheck, initcheck, or all
+  --timeout DURATION   Per-test GNU timeout (default: 600s; L5: 5400s)
+  --build-timeout DURATION  Per-build timeout (default: 1800s)
+  --lib-bin PATH       Prebuilt Rust library test executable
+  --cli-bin PATH       Prebuilt Rust CLI test executable (L1/L5)
+  --out DIRECTORY      New directory for run evidence
+  --list               Print selected exact tests without executing anything
+  --full               Explicitly authorize L5 full-model instrumentation
+Compatibility: fast = L1; targeted = L1+L2; hardware = L1+L2+L4;
+rs06-h = L2 geometry; acceptance = L5 (requires --full).
+HELP
 }
-one_test() {
-  local output
-  output=$(mktemp)
-  if ! "$@" 2>&1 | tee "$output"; then
-    rm -f "$output"
-    return 1
-  fi
-  if ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$output"; then
-    printf 'Expected one passing exact test from %s\n' "$*" >&2
-    rm -f "$output"
-    return 1
-  fi
-  rm -f "$output"
-}
-lib() { local name=$1; shift; run "lib:$name" one_test cargo test $T --lib "$name" -- --exact --include-ignored "$@"; }
-bin() { run "bin:$1" one_test cargo test $T --bin rustingstrata "$1" -- --exact; }
-san() {
-  local tool=$1 name=$2 exe=$3
-  run "san-$tool:$name" one_test compute-sanitizer --tool "$tool" --error-exitcode 99 "$exe" "$name" --exact --include-ignored
-}
-lib_test_executable() {
-  cargo test $T --lib --no-run --message-format=json | python3 -c '
-import json, sys
+die() { printf '%s\n' "$*" >&2; exit 2; }
 
-artifacts = (json.loads(line) for line in sys.stdin)
-paths = [a["executable"] for a in artifacts
-         if a["reason"] == "compiler-artifact" and a.get("executable")
-         and a["profile"]["test"] and "lib" in a["target"]["kind"]]
-if len(paths) != 1:
-    sys.exit("Expected exactly one library test executable")
-print(paths[0])
-'
-}
-need_hw() {
-  : "${RS05_B_GGUF:?}" "${STRATA_NVRTC:?}"
-  export STRATA_EXPERIMENTAL_PASCAL=1
-}
+invocation=("$0" "$@")
+level=${1:-}
+case $level in ''|-h|--help) usage; exit 0 ;; esac
+shift
+group=all sanitizer=all limit= build_limit=1800s lib_bin= cli_bin= out= list=0 full=0
+while (($#)); do
+  case $1 in
+    --list) list=1; shift; continue ;;
+    --full) full=1; shift; continue ;;
+  esac
+  (($# >= 2)) || die "Missing value for $1"
+  case $1 in
+    --group) group=$2 ;;
+    --sanitizer) sanitizer=$2 ;;
+    --timeout) limit=$2 ;;
+    --build-timeout) build_limit=$2 ;;
+    --lib-bin) lib_bin=$2 ;;
+    --cli-bin) cli_bin=$2 ;;
+    --out) out=$2 ;;
+    *) die "Unknown option: $1" ;;
+  esac
+  shift 2
+done
 
-fast() {  # no GPU; seconds after the first build
-  run check cargo check $T --all-targets
-  lib cuda::tests::rs02_kernel_policy
-  lib cuda::tests::min_arch_error_rejects_pascal_and_older
-  lib config::hadamard_ssm_out_regroups_the_value_heads
-  lib cuda::pascal_prefill::launch::rs04_b_checks_pascal_launch_contract
-  lib cuda::pascal_prefill::launch::rs05_b_checks_bonsai_prefill_boundary
-  lib cuda::tests::rs06_h_checks_pascal_attention_policy_and_decode_resources
-  lib cuda::pascal_prefill::launch::rs06_h_checks_model_prefill_dispatch_and_extents
-  lib gpu_model::pascal::tests::rs06_a_allows_compatible_profile_with_other_name_and_size
-  lib gpu_model::pascal::tests::rs06_a_rejects_incompatible_arch_geometry_and_tensors
-  lib gpu_model::pascal::tests::rs06_h_checks_model_capabilities_before_cuda
-  lib gpu_model::pascal::tests::rs06_h_allows_compatible_dense_geometry_with_different_model_dimensions
-  lib gpu_model::pascal::tests::rs06_h_checks_linear_kv_context_boundaries
-  bin flag_tests::rs05_u2_pascal_gate_rejects_dynamic_chunk
-  bin flag_tests::rs05_u2_pascal_gate_rejects_video
-}
-targeted_hw() { # GPU, small kernels: run the ones touching the changed area (see docs/pascal/RS-TEST.md)
-  need_hw
-  lib cuda::tests::rs03_b_executes_pascal_add
-  lib cuda::tests::rs03_c_executes_pascal_dp4a_gemv
-  lib cuda::tests::rs03_d_executes_pascal_fma_gemm
-  lib cuda::pascal_attention_test::rs03_e_checks_fp16_kv_and_decode
-  lib cuda::pascal_prefill::hardware::rs04_b_checks_pascal_tiled_prefill
-  lib cuda::pascal_prefill::hardware::rs05_b_bonsai_attention_dispatch
-}
-bonsai() {  # the Bonsai 2B Q2_0 regression baseline: model load + numerics, once
-  need_hw
-  : "${RS05_B_LOGITS:?}"
-  lib gpu_model::pascal::tests::rs05_b_bonsai_cuda
-}
-
-geometry_hw() {
-  : "${STRATA_NVRTC:?}"
-  export STRATA_EXPERIMENTAL_PASCAL=1
-  lib cuda::pascal_attention_test::rs06_h_checks_decode_geometry_matrix --nocapture
-  lib cuda::pascal_prefill::hardware::rs06_h_checks_prefill_then_decode --nocapture
-  lib cuda::pascal_prefill::hardware::rs06_h_checks_bonsai_dispatch_extended_context --nocapture
-}
-
-case $level in
-  fast) fast ;;
-  targeted) fast; targeted_hw ;;                    # edit the list to the touched component
-  hardware) fast; targeted_hw; bonsai ;;
-  rs06-h) geometry_hw ;;
-  acceptance)
-    need_hw
-    : "${XDG_CACHE_HOME:?use a fresh cache directory}" "${RS05_B_LOGITS:?}"
-    fast
-    lib cuda::tests::rs03_a_loads_pascal_module
-    targeted_hw
-    geometry_hw
-    bonsai
-    test_exe=$(lib_test_executable)
-    for tool in memcheck synccheck initcheck racecheck; do
-      RS05_B_LOGITS="$RS05_B_LOGITS.$tool.f32" san "$tool" gpu_model::pascal::tests::rs05_b_bonsai_cuda "$test_exe"
-    done
-    for tool in memcheck synccheck initcheck racecheck; do
-      san "$tool" cuda::pascal_prefill::hardware::rs04_b_checks_pascal_tiled_prefill "$test_exe"
-    done
-    echo "Acceptance also needs: cmp of logits against the control build, llama.cpp reference check, negative CLI checks, perf vs control (docs/pascal/RS05-U2.md 6.5-6.9)." ;;
-  *) echo "unknown level $level" >&2; exit 2 ;;
+case ${level^^} in
+  L1|FAST) stages=L1 ;;
+  L2) stages=L2 ;;
+  L3) stages=L3 ;;
+  L4) stages=L4 ;;
+  L5|ACCEPTANCE) stages=L5 ;;
+  TARGETED) stages="L1 L2" ;;
+  HARDWARE) stages="L1 L2 L4" ;;
+  RS06-H) stages=L2; group=geometry ;;
+  *) die "Unknown validation level: $level" ;;
 esac
+if [[ $stages == L5 ]]; then
+  [[ $group == all && $sanitizer == all ]] || die "L5 requires the complete selection"
+  ((list || full)) || die "L5 requires --full and a separately approved acceptance plan"
+  limit=${limit:-5400s}
+else
+  limit=${limit:-600s}
+fi
+for duration in "$limit" "$build_limit"; do
+  [[ $duration =~ ^[0-9]+([.][0-9]+)?[smhd]?$ && $duration =~ [1-9] ]] || die "Invalid timeout: $duration"
+done
+case $sanitizer in all|racecheck|memcheck|synccheck|initcheck) ;; *) die "Unknown sanitizer: $sanitizer" ;; esac
+[[ $stages == L3 || $sanitizer == all ]] || die "--sanitizer requires L3"
+
+cuda=cuda::tests
+launch=cuda::pascal_prefill::launch
+prefill=cuda::pascal_prefill::hardware
+attn=cuda::pascal_attention_test
+kernels=cuda::pascal_kernel_test
+model=gpu_model::pascal::tests
+bonsai=$model::rs05_b_bonsai_cuda
+module=$cuda::rs03_a_loads_pascal_module
+
+targets=() names=() tools=() groups=()
+add() {
+  targets+=("$1") names+=("$2") tools+=("${3:--}") groups+=("${4:-host}")
+}
+host() {
+  local name
+  for name in rs02_kernel_policy rs02_hd256_exceeds_pascal_block_limit min_arch_error_rejects_pascal_and_older \
+      rs04_b_checks_pascal_source_and_resources rs06_h_checks_pascal_attention_policy_and_decode_resources \
+      cache_key_depends_on_nvrtc_tag; do
+    add lib "$cuda::$name"
+  done
+  add lib config::hadamard_rotation_is_the_matrix_product
+  add lib config::hadamard_ssm_out_regroups_the_value_heads
+  for name in rs04_b_checks_pascal_launch_contract rs05_b_checks_bonsai_prefill_boundary \
+      rs06_h_checks_model_prefill_dispatch_and_extents; do
+    add lib "$launch::$name"
+  done
+  for name in rs06_a_allows_compatible_profile_with_other_name_and_size \
+      rs06_a_rejects_incompatible_arch_geometry_and_tensors rs06_h_checks_model_capabilities_before_cuda \
+      rs06_h_allows_compatible_dense_geometry_with_different_model_dimensions \
+      rs06_h_checks_linear_kv_context_boundaries rs06_b_allows_ctx_512_to_4096_and_checks_vram_budget; do
+    add lib "$model::$name"
+  done
+  for name in rs05_u2_pascal_gate_rejects_dynamic_chunk rs05_u2_pascal_gate_rejects_video \
+      rs06_a_pascal_gate_blocks_unapproved_commands rs06_b_pascal_gate_allows_chat_serve_interface_and_rejects_invalid_modes; do
+    add cli "flag_tests::$name"
+  done
+}
+
+kernel() {
+  local suite=$1 name=$2 tool=${3:--} stage=${4:-L2}
+  if [[ $group == all || $group == "$suite" || ($stage == L2 && $group == geometry &&
+       ( $suite == attention || $suite == decode || $suite == prefill || $suite == kv )) ]]; then
+    add gpu "$name" "$tool" "$suite"
+  fi
+}
+isolated() {
+  # Module-load is opt-in so routine suites use the prepared revision cache.
+  if [[ $group == module || $stages == L5 ]]; then kernel module "$module"; fi
+  kernel add "$cuda::rs03_b_executes_pascal_add"
+  kernel gemv "$cuda::rs03_c_executes_pascal_dp4a_gemv"
+  kernel gemm "$cuda::rs03_d_executes_pascal_fma_gemm"
+  kernel dequant "$kernels::pascal_q2_dequant"
+  kernel hadamard "$kernels::pascal_hadamard"
+  kernel conv "$kernels::pascal_conv_fifo"
+  kernel state "$kernels::pascal_delta_state"
+  kernel prefill "$prefill::rs04_b_checks_pascal_tiled_prefill"
+  kernel decode "$attn::rs06_h_checks_decode_geometry_matrix"
+  kernel kv "$attn::rs03_e_checks_fp16_kv_and_decode"
+  kernel attention "$prefill::rs05_b_bonsai_attention_dispatch"
+  kernel attention "$prefill::rs06_h_checks_bonsai_dispatch_extended_context"
+  kernel attention "$prefill::rs06_h_checks_prefill_then_decode"
+  kernel prefill "$prefill::pascal_attention_16_4"
+}
+safety() {
+  local tool=$1
+  kernel attention "$prefill::pascal_tiled_sanitizer" "$tool" L3
+  if [[ $group == prefill || $group == decode || $group == kv ]]; then
+    kernel "$group" "$prefill::pascal_tiled_sanitizer" "$tool" L3
+  fi
+  kernel gemv "$cuda::rs03_c_executes_pascal_dp4a_gemv" "$tool" L3
+  kernel gemm "$cuda::rs03_d_executes_pascal_fma_gemm" "$tool" L3
+  kernel hadamard "$kernels::pascal_hadamard" "$tool" L3
+  kernel state "$kernels::pascal_delta_state" "$tool" L3
+  # These fixtures have no shared-memory exchange or barriers.
+  case $tool in racecheck|synccheck) local selected=NA ;; *) local selected=$tool ;; esac
+  kernel add "$cuda::rs03_b_executes_pascal_add" "$selected" L3
+  kernel dequant "$kernels::pascal_q2_dequant" "$selected" L3
+  kernel conv "$kernels::pascal_conv_fifo" "$selected" L3
+}
+for stage in $stages; do
+  case $stage in
+    L1) [[ $group == all || $group == host || $stages != L1 ]] || die "L1 supports only host"; host ;;
+    L2) isolated ;;
+    L3)
+      for tool in racecheck memcheck synccheck initcheck; do
+        if [[ $sanitizer == all || $sanitizer == "$tool" ]]; then safety "$tool"; fi
+      done ;;
+    L4) [[ $group == all || $group == bonsai || $stages != L4 ]] || die "L4 supports only bonsai"
+        add model "$bonsai" - bonsai ;;
+    L5)
+      host
+      isolated
+      add model "$bonsai" - bonsai
+      for tool in memcheck synccheck initcheck racecheck; do
+        add model "$bonsai" "$tool" bonsai
+        add gpu "$prefill::rs04_b_checks_pascal_tiled_prefill" "$tool" prefill
+      done ;;
+  esac
+done
+(("${#names[@]}" > 0)) || die "No tests for group $group at $level"
+if [[ $stages == *L2* && $stages != L2 && $group != all ]]; then
+  printf '%s\n' "${groups[@]}" | grep -Fxq "$group" || die "Unknown group: $group"
+fi
+if ((list)); then
+  printf 'TARGET\tGROUP\tSANITIZER\tEXACT_TEST\n'
+  for i in "${!names[@]}"; do
+    printf '%s\t%s\t%s\t%s\n' "${targets[i]}" "${groups[i]}" "${tools[i]}" "${names[i]}"
+  done
+  exit 0
+fi
+
+if [[ -n $out ]]; then
+  mkdir -- "$out"
+  out=$(realpath -- "$out")
+else
+  out=$(mktemp -d "${TMPDIR:-/tmp}/pascal-validation.XXXXXXXX")
+fi
+printf 'Evidence directory %s\n' "$out"
+evidence=$out/results.tsv
+printf 'step\tstatus\texit_code\tseconds\tdetail\n' > "$evidence"
+overall=0 step=0 child= label= started=0
+record() {
+  local status=$1 rc=$2 elapsed=$3 detail=$4
+  printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$status" "$rc" "$elapsed" "$detail" | tee -a "$evidence"
+  case $status in
+    FAIL) if ((overall == 0 || overall == 2)); then overall=$rc; fi ;;
+    INCOMPLETE) if ((overall == 0 || overall == 2)); then overall=$rc; fi ;;
+    'NOT RUN') if ((overall == 0)); then overall=2; fi ;;
+  esac
+}
+interrupt() {
+  local signal=$1 rc=$2 raw=-
+  if [[ -n $child ]]; then
+    kill -s "$signal" "$child" 2>/dev/null || true
+    wait "$child" && raw=0 || raw=$?
+  fi
+  if [[ -n ${active_log:-} ]]; then printf '%s\n' "$raw" > "${active_log%.log}.exit"; fi
+  record INCOMPLETE "$rc" "$((SECONDS - started))" "interrupted ($signal), command exit $raw ${active_log:-}"
+  exit "$rc"
+}
+trap 'interrupt TERM 143' TERM
+# Background jobs inherit ignored SIGINT from Bash. Forward TERM to the active timeout.
+trap 'interrupt TERM 130' INT
+trap 'interrupt HUP 129' HUP
+
+run() {
+  local kind=$1 duration=$2; shift 2
+  local log rc=0
+  ((step += 1))
+  printf -v log '%s/%03d.log' "$out" "$step"
+  printf '%q ' "$@" > "${log%.log}.command"
+  printf '\n' >> "${log%.log}.command"
+  active_log=$log
+  started=$SECONDS
+  timeout --kill-after=10s "$duration" /usr/bin/time -o "${log%.log}.time" \
+    -f 'elapsed_seconds=%e host_max_rss_KiB=%M' "$@" > "$log" 2>&1 &
+  child=$!
+  wait "$child" || rc=$?
+  child=
+  printf '%s\n' "$rc" > "${log%.log}.exit"
+  active_log=
+  local elapsed=$((SECONDS - started))
+  case $rc in
+    124|137|129|130|143) record INCOMPLETE "$rc" "$elapsed" "$log (timeout or signal)"; return ;;
+    0) ;;
+    *) record FAIL "$rc" "$elapsed" "$log"; return ;;
+  esac
+  if [[ $kind != command ]] && ! awk '
+      /^running / { runs++; if ($0 == "running 1 test") one++ }
+      /^test result:/ { summaries++; if ($0 ~ /^test result: ok\. 1 passed; 0 failed; 0 ignored;/) passed++ }
+      END { exit !(runs == 1 && one == 1 && summaries == 1 && passed == 1) }
+    ' "$log"; then
+    record INCOMPLETE 3 "$elapsed" "$log (expected exactly one passing test)"
+  elif [[ $kind == racecheck ]] && ! grep -Eq 'RACECHECK SUMMARY: 0 hazards displayed \(0 errors, 0 warnings\)' "$log"; then
+    record INCOMPLETE 3 "$elapsed" "$log (missing clean Racecheck summary)"
+  elif [[ $kind =~ ^(memcheck|synccheck|initcheck)$ ]] && ! grep -Eq 'ERROR SUMMARY: 0 errors([[:space:]]|$)' "$log"; then
+    record INCOMPLETE 3 "$elapsed" "$log (missing clean sanitizer summary)"
+  else
+    record PASS 0 "$elapsed" "$log"
+  fi
+}
+
+{
+  git rev-parse HEAD
+  git status --porcelain --untracked-files=no
+  uname -a
+  printf 'requested command '
+  printf '%q ' "${invocation[@]}"
+  printf '\n'
+  for var in RUSTFLAGS CARGO_TARGET_DIR CARGO_PROFILE_TEST_OPT_LEVEL XDG_CACHE_HOME CUDA_CACHE_PATH CUDA_CACHE_DISABLE CUDA_VISIBLE_DEVICES; do
+    printf '%s=%q\n' "$var" "${!var-}"
+  done
+  # Only validation-relevant flags, without dumping the rest of the environment.
+  for var in STRATA_KV STRATA_KV_K STRATA_KV_V STRATA_KV_Q8 STRATA_LLAMA_NUMERICS STRATA_NVRTC_OPTS STRATA_CUDA_SYNC \
+      STRATA_NO_DP4A STRATA_GEMM_TC STRATA_GEMV_BLOCK STRATA_GEMV_BLOCK_DENSE STRATA_RPW STRATA_RPW_DENSE; do
+    printf '%s=%q\n' "$var" "${!var-}"
+  done
+  for file in /sys/devices/system/cpu/intel_pstate/no_turbo /sys/devices/system/cpu/cpufreq/{boost,policy0/scaling_governor,policy0/energy_performance_preference}; do
+    if [[ -r $file ]]; then printf '%s=' "$file"; cat "$file"; fi
+  done
+} > "$out/environment.log" 2>&1
+
+if ! command -v timeout >/dev/null || [[ ! -x /usr/bin/time ]]; then
+  label=prerequisites; record 'NOT RUN' - 0 'GNU timeout and /usr/bin/time are required'; exit 2
+fi
+lib_reason= cli_reason= hw_reason= model_reason=
+resolve() {
+  local binary=$1 target=$2 artifact=$3
+  local -n path=$binary reason=${binary%%_*}_reason
+  if [[ -z $path ]]; then
+    if ! command -v cargo >/dev/null || ! command -v python3 >/dev/null; then
+      reason="cargo and python3 are required to resolve $target or supply a prebuilt binary"
+      return
+    fi
+    label=build-$target
+    run command "$build_limit" nice -n 15 cargo test --locked -j 2 --no-run --message-format=json "${@:4}"
+    path=$(python3 - "$out/$(printf '%03d' "$step").log" "$target" <<'PY'
+import json
+import sys
+
+paths = []
+with open(sys.argv[1]) as log:
+    for line in log:
+        if not line.startswith("{"):
+            continue
+        entry = json.loads(line)
+        if entry.get("reason") == "compiler-artifact" and sys.argv[2] in entry["target"]["kind"]:
+            if entry["profile"]["test"] and entry.get("executable"):
+                paths.append(entry["executable"])
+if len(paths) == 1:
+    print(paths[0])
+PY
+)
+  fi
+  if [[ ! -f $path || ! -x $path ]]; then
+    reason="missing or non-executable $artifact test binary"
+  else
+    path=$(realpath -- "$path")
+    sha256sum -- "$path" >> "$out/binaries.sha256"
+  fi
+}
+
+if [[ " ${targets[*]} " =~ \ (gpu|model)\  ]]; then
+  export STRATA_EXPERIMENTAL_PASCAL=1
+  printf 'STRATA_EXPERIMENTAL_PASCAL=1\n' >> "$out/environment.log"
+  if ! command -v nvidia-smi >/dev/null; then
+    hw_reason='nvidia-smi is unavailable'
+  elif ! nvidia-smi --query-gpu=name,uuid,compute_cap,memory.total,driver_version --format=csv,noheader > "$out/gpu.log" 2>&1; then
+    hw_reason='NVIDIA driver/device unavailable, see gpu.log'
+  elif ! grep -Eq ', 6\.1,' "$out/gpu.log"; then
+    hw_reason='no visible SM 6.1 device, see gpu.log'
+  elif [[ ${STRATA_NVRTC:-} != /* || ! -r ${STRATA_NVRTC:-} ]]; then
+    hw_reason='set STRATA_NVRTC to the readable absolute NVRTC library path'
+  elif [[ ${XDG_CACHE_HOME:-} != /* ]]; then
+    hw_reason='set XDG_CACHE_HOME to an absolute revision cache directory'
+  else
+    sha256sum -- "$STRATA_NVRTC" > "$out/nvrtc.sha256"
+    printf '%s\n' "$(realpath -- "$STRATA_NVRTC")" > "$out/nvrtc-path.txt"
+  fi
+fi
+if [[ " ${targets[*]} " == *" model "* && -z $hw_reason ]]; then
+  if [[ ! -r ${RS05_B_GGUF:-} || ! -f ${RS05_B_GGUF:-} ]]; then
+    model_reason='missing RS05_B_GGUF (Bonsai 2B Q2_0)'
+  else
+    label=model-identity
+    run command "$build_limit" sha256sum -- "$RS05_B_GGUF"
+    hash_log=$out/$(printf '%03d' "$step").log
+    if ! grep -Eq '^c2893fa6f951daee8b7263d5f49b455e57989ef56417a22125b03566dc560650 ' "$hash_log"; then
+      model_reason='Bonsai GGUF hash does not match the frozen regression fixture'
+    fi
+  fi
+fi
+cache_manifest() {
+  local cache=${XDG_CACHE_HOME:-}/rusting_strata
+  if [[ -z $hw_reason && -n ${XDG_CACHE_HOME:-} && -d $cache ]]; then
+    find "$cache" -maxdepth 1 -type f -name '*.cubin' -print0 | sort -z | xargs -0 -r sha256sum --
+  fi
+}
+cache_manifest > "$out/cubin-before.sha256"
+
+if [[ " ${targets[*]} " == *" cli "* ]]; then
+  label=cargo-check
+  if command -v cargo >/dev/null; then
+    { cargo --version; rustc -Vv; } >> "$out/environment.log" 2>&1
+    run command "$build_limit" nice -n 15 cargo check --locked --tests -j 2
+  else
+    record 'NOT RUN' - 0 'cargo check requires Cargo'
+  fi
+  resolve cli_bin bin CLI --bin rustingstrata
+fi
+if [[ " ${targets[*]} " == *" lib "* || ( -z $hw_reason && ( " ${targets[*]} " == *" gpu "* || -z $model_reason ) ) ]]; then
+  # A non-applicable sanitizer selection has no executable dependency.
+  for i in "${!names[@]}"; do
+    if [[ ${targets[i]} != cli && ${tools[i]} != NA ]]; then
+      resolve lib_bin lib library --lib
+      break
+    fi
+  done
+fi
+if [[ " ${tools[*]} " =~ \ (racecheck|memcheck|synccheck|initcheck)\  ]] && command -v compute-sanitizer >/dev/null; then
+  label=sanitizer-version
+  run command "$build_limit" compute-sanitizer --version
+fi
+
+for i in "${!names[@]}"; do
+  name=${names[i]} tool=${tools[i]} target=${targets[i]}
+  label=${groups[i]}/$tool/$name
+  if [[ $tool == NA ]]; then
+    record 'NOT APPLICABLE' - 0 'this fixture exercises no shared exchange or barrier'
+    continue
+  fi
+  reason=$lib_reason exe=$lib_bin
+  args=(--exact --nocapture --test-threads=1)
+  case $target in
+    cli) reason=$cli_reason; exe=$cli_bin ;;
+    gpu|model)
+      reason=${hw_reason:-$reason}
+      args+=(--ignored)
+      if [[ $target == model ]]; then reason=${reason:-$model_reason}; fi
+      ;;
+  esac
+  if [[ $tool != - ]] && ! command -v compute-sanitizer >/dev/null; then
+    reason=${reason:-compute-sanitizer unavailable}
+  fi
+  if [[ $name == "$module" && -z $reason && -e $XDG_CACHE_HOME/rusting_strata ]]; then
+    reason='module-load probe requires a fresh XDG_CACHE_HOME'
+  fi
+  if [[ -n $reason ]]; then
+    record 'NOT RUN' - 0 "$reason"
+    continue
+  fi
+  cmd=("$exe" "$name" "${args[@]}")
+  kind=test
+  if [[ $tool != - ]]; then
+    kind=$tool
+    cmd=(compute-sanitizer --tool "$tool" --error-exitcode 99 "${cmd[@]}")
+  fi
+  if [[ $target == model ]]; then
+    logit_tag=$tool
+    if [[ $tool == - ]]; then logit_tag=plain; fi
+    cmd=(env "RS05_B_LOGITS=$out/bonsai-$logit_tag.f32" "${cmd[@]}")
+  fi
+  run "$kind" "$limit" "${cmd[@]}"
+done
+cache_manifest > "$out/cubin-after.sha256"
+if [[ $stages == L5 ]]; then
+  for output in "$out"/bonsai-*.f32; do
+    [[ -f $output ]] || continue
+    label=control-cmp/${output##*/}
+    if [[ -r ${RS05_CONTROL_LOGITS:-} ]]; then
+      run command "$limit" cmp -- "$RS05_CONTROL_LOGITS" "$output"
+    else
+      record 'NOT RUN' - 0 'set RS05_CONTROL_LOGITS to the archived control'
+    fi
+  done
+  label=manual-acceptance
+  record 'NOT RUN' - 0 'Complete llama.cpp, negative CLI and performance checks per approved plan (RS05-U2 §§6.5–6.9)'
+fi
+label=selection
+if ((overall)); then
+  printf 'Selection did not pass (exit %s). See %s\n' "$overall" "$evidence"
+else
+  if awk -F '\t' '$1 ~ /::/ && $2 == "PASS" { found=1 } END { exit !found }' "$evidence"; then
+    printf 'Selected checks passed. See %s\n' "$evidence"
+  else
+    printf 'No applicable checks executed. See %s\n' "$evidence"
+    overall=4
+  fi
+fi
+exit "$overall"

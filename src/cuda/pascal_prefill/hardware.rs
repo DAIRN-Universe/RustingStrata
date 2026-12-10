@@ -70,6 +70,51 @@ fn rs06_h_checks_prefill_then_decode() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires SM 6.1 and a warm Pascal cubin cache"]
+fn pascal_tiled_sanitizer() -> anyhow::Result<()> {
+    let (ctx, functions, cache_hit) = load_pascal_module(0)?;
+    ensure!(cache_hit, "run the Pascal module load test with this cache first");
+    let stream = ctx.new_stream()?;
+    for tile in TILES {
+        for (nh, nkv, start, queries, gated) in [
+            (2, 2, 0, 65, false),
+            (4, 2, 31, 33, true),
+            (8, 2, 31, 33, true),
+            (8, 2, 4063, 32, true),
+            (16, 2, 31, 33, true),
+        ] {
+            let request = Request {
+                start, queries, nh, nkv, hd: tile.hd,
+                scale: 1.0 / (tile.hd as f32).sqrt(),
+            };
+            check_case(&stream, &functions, request, gated, false, true)
+                .with_context(|| format!("HD={} {nh}/{nkv} start={start} T={queries}", tile.hd))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires SM 6.1 and a warm Pascal cubin cache"]
+fn pascal_attention_16_4() -> anyhow::Result<()> {
+    let (ctx, functions, cache_hit) = load_pascal_module(0)?;
+    ensure!(cache_hit, "run the Pascal module load test with this cache first");
+    let stream = ctx.new_stream()?;
+    // Low-level kernel coverage. Model admission still rejects this head pair.
+    for tile in TILES {
+        for (start, queries) in [(0, 65), (31, 33), (255, 2), (1023, 2), (2047, 2), (4094, 2)] {
+            let request = Request {
+                start, queries, nh: 16, nkv: 4, hd: tile.hd,
+                scale: 1.0 / (tile.hd as f32).sqrt(),
+            };
+            check_case(&stream, &functions, request, true, false, false)
+                .with_context(|| format!("HD={} 16/4 start={start} T={queries}", tile.hd))?;
+        }
+    }
+    Ok(())
+}
+
 fn check_case(
     stream: &Arc<CudaStream>, functions: &HashMap<String, CudaFunction>, request: Request,
     gated: bool, extreme: bool, decode_next: bool,

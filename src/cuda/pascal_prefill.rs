@@ -198,6 +198,15 @@ pub(super) mod launch {
     #[test]
     fn rs06_h_checks_model_prefill_dispatch_and_extents() -> anyhow::Result<()> {
         for (hd, shared) in [(64, 16_512), (128, 28_800), (256, 34_944)] {
+            let future = Request { start: 4064, queries: 32, nh: 16, nkv: 4, hd, scale: 1.0 };
+            let q = future.queries * future.nh * hd;
+            let kv = 4096 * future.nkv * hd;
+            let lengths = Lengths { q, out: q, k: kv, v: kv, gate: Some(2 * q), step: 2 };
+            let options = Options::default();
+            let plan = future.plan(lengths, options)?.context("missing 16/4 kernel plan")?;
+            assert_eq!(plan.nkv, 4);
+            assert_eq!(plan.config.shared_mem_bytes, shared);
+            assert!(future.model_plan(lengths, options).err().context("16/4 unexpectedly admitted")?.to_string().contains("head counts 16/4"));
             for nh in [2, 4, 8, 16] {
                 for ctx in [256, 512, 1024, 2048, 4096] {
                     let request = Request { start: ctx - 32, queries: 32, nh, nkv: 2, hd, scale: 1.0 };

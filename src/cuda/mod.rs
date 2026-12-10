@@ -20,6 +20,8 @@ mod pascal_prefill;
 mod attention_reference;
 #[cfg(test)]
 mod pascal_attention_test;
+#[cfg(test)]
+mod pascal_kernel_test;
 
 #[cfg(test)]
 use crate::{quant, weights};

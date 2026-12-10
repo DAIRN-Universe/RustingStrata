@@ -43,10 +43,9 @@
 - Document unrelated defects separately.
 - Record changes, verification results, limitations, and GO/NO-GO in `docs/pascal/`.
 - Stop for review before starting the next stage.
+
 ## Test Policy
 
-- Use `tools/pascal-test.sh`. Levels: `fast` (check + CPU unit tests, every change), `targeted` (plus GPU tests of the touched component), `hardware` (plus one Bonsai 2B Q2_0 run), `acceptance` (plus sanitizers, control logit `cmp`, llama.cpp, negative CLI checks; for stage completion or upstream integration).
-- Run exact tests (`--exact`), never the full suite. Reuse one build directory and CUDA cache per revision; use a fresh cache only for module-load tests.
-- Sanitizers and Racecheck only at acceptance, or when kernel synchronization/shared memory changed.
-- CPU results never replace hardware results. Do not relax tolerances. Record times in the stage report.
-- On Acer, run lightweight compilation checks only: `nice -n 15 cargo check --locked -j 2` (add `--tests` when test code changes) with `CARGO_TARGET_DIR=/opt/rust/target/RustingStrata`. Defer release builds, full test suites, CUDA hardware tests, benchmarks, and Compute Sanitizer to Lenovo.
+- Use `tools/pascal-test.sh` with L1 host checks, L2 isolated kernels, L3 targeted sanitizers, L4 Bonsai 2B regression, and explicitly planned L5 acceptance. Select affected groups and justify evidence reuse in the stage report. [Pascal validation guide](docs/pascal/PASCAL-TEST-OPTIMIZATION.md)
+- Run exact tests. Keep the numerical tolerances and record runtime, toolchain, artifacts and result status. Reuse the revision's cubin cache, starting fresh only for module-load validation. Reopen full-model instrumentation when evidence is invalidated.
+- On Acer use `CARGO_TARGET_DIR=/opt/rust/target/RustingStrata nice -n 15 cargo check --locked -j 2` (add `--tests` for test changes) and authorized exact CPU tests or portable test artifact builds. Use `RUSTFLAGS="-C target-cpu=x86-64-v3"` for transfer builds. Run GPU tests, sanitizers and benchmarks on Lenovo.
