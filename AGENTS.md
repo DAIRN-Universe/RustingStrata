@@ -49,3 +49,4 @@
 - Run exact tests (`--exact`), never the full suite. Reuse one build directory and CUDA cache per revision; use a fresh cache only for module-load tests.
 - Sanitizers and Racecheck only at acceptance, or when kernel synchronization/shared memory changed.
 - CPU results never replace hardware results. Do not relax tolerances. Record times in the stage report.
+- On Acer, run lightweight compilation checks only: `nice -n 15 cargo check --locked -j 2` (add `--tests` when test code changes) with `CARGO_TARGET_DIR=/opt/rust/target/RustingStrata`. Defer release builds, full test suites, CUDA hardware tests, benchmarks, and Compute Sanitizer to Lenovo.
