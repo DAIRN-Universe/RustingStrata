@@ -8,6 +8,11 @@ Ideas from users are welcome. Open an issue, or comment on one, to suggest an it
 Every change keeps single-user greedy output unchanged by default. It must match llama.cpp in `tools/parity.py`
 before it ships.
 
+## Experimental NVIDIA Pascal (SM 6.1)
+
+- **RS05 hardware acceptance remains open (NO-GO).** The archived RS05-U3 logits match the 1.7.0 control byte for byte. Closing RS05 requires the final Lenovo Racecheck artifacts to verify the sanitizer summary, Rust test result, exit code, candidate and model identity, and logits. [RS05 final acceptance report](docs/pascal/RS05-FINAL.md)
+- The reported full-model Racecheck baseline is **2369.64 s** (~39 min 30 s) on the Lenovo GTX 1050 Mobile. Future incremental validation and runtime optimization are tracked separately. [Issue #6](https://github.com/DAIRN-Universe/RustingStrata/issues/6)
+
 ## Serving
 
 - Serving many users with MoE models on a machine with a lot of RAM and little VRAM. Continuous batching reads the
