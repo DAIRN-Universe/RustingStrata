@@ -858,6 +858,7 @@ impl GpuModel<'_> {
                 Vec::new()
             };
             if il < c.n_layer {
+                self.stage_stream_layer(il)?;
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
                         for r in 0..t {

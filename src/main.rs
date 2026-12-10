@@ -254,6 +254,9 @@ struct Engine {
     /// Prompts shorter than this skip the batched prefill [default: from `strata calibrate`, else 32].
     #[arg(long)]
     short: Option<usize>,
+    /// Experimental Pascal dense layer streaming: keep only the first N layers resident in VRAM.
+    #[arg(long)]
+    pascal_resident_layers: Option<usize>,
     /// Run on the CPU when no GPU backend opens (the bare `strata` launch).
     #[arg(skip)]
     cpu_fallback: bool,
@@ -561,6 +564,10 @@ impl Runner<'_> {
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
             detail!("mailbox traffic: {} GPU writes, {} host routing reads ({mode})", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()));
+            if let Some((res, total, buf_bytes, htod_bytes, htod_transfers)) = g.stream_stats() {
+                say!("experimental Bonsai streaming H2D: {:.1} MB in {} transfers ({res}/{total} resident, {} KB buffer)",
+                    htod_bytes as f64 / 1048576.0, htod_transfers, buf_bytes >> 10);
+            }
             for p in g.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
         }
         Ok(())
@@ -827,10 +834,15 @@ impl Engine {
                 Some(ChunkArg::Fixed(n)) => n,
                 Some(ChunkArg::Dynamic) => anyhow::bail!("experimental Bonsai requires a fixed --chunk, not dynamic"),
             };
-            let g = GpuModel::load_pascal(m, self.device[0], self.ctx, chunk, margin)?;
+            let g = GpuModel::load_pascal_with_streaming(m, self.device[0], self.ctx, chunk, margin, self.pascal_resident_layers)?;
             say!("experimental Bonsai settings: ctx {}, chunk {chunk}, FP16 KV, one slot and no drafts", self.ctx);
+            if let Some((res, total, buf_bytes, _, _)) = g.stream_stats() {
+                say!("experimental Bonsai streaming: {res}/{total} layers resident in VRAM, {} KB staging buffer", buf_bytes >> 10);
+            }
             return Ok(Runner::Gpu(Box::new(g)));
         }
+        anyhow::ensure!(self.pascal_resident_layers.is_none(),
+            "--pascal-resident-layers requires STRATA_EXPERIMENTAL_PASCAL=1");
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
         let open = || backend::open_all(self.backend.as_deref(), &self.device);
@@ -6494,6 +6506,18 @@ mod flag_tests {
             super::Cli::try_parse_from(["rustingstrata", "serve", "--gpu", "--open"]).unwrap().cmd else { unreachable!() };
         engine.cpu_fallback = true;
         assert!(super::check_pascal_cmd(&super::Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, engine }).is_err());
+    }
+
+    #[test]
+    fn rs07_a_pascal_streaming_flag_parses() {
+        use clap::Parser;
+        for args in [
+            vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "chat", "--model", "m.gguf", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0", "--pascal-resident-layers", "12"],
+        ] {
+            let cmd = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
+            super::check_pascal_cmd(&cmd).unwrap();
+        }
     }
 
     #[test]

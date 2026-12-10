@@ -186,6 +186,78 @@ struct Batch { dense: bool, cap: usize, rows: usize, step: Buf, kvt: Buf, logits
 #[derive(Clone)]
 struct MhcRouter { weight: GpuTensor, buf: Buf, out_dim: usize }
 
+/// Synchronous dense layer streaming: first `resident_layers` stay in VRAM, remaining layers stay in host RAM
+/// and are copied into one reusable GPU staging buffer (`buf`) right before each layer runs.
+struct DenseStream {
+    resident_layers: usize,
+    buf: Buf,
+    layers: Vec<Vec<u8>>,
+    htod_bytes: std::cell::Cell<u64>,
+    htod_transfers: std::cell::Cell<u64>,
+}
+
+const STREAM_ALIGN: usize = 256;
+
+fn stream_layer_tensors(c: &crate::config::ModelConfig, il: usize) -> Vec<&'static str> {
+    let mut names = vec!["attn_norm.weight", "post_attention_norm.weight"];
+    if c.layers[il] == LayerKind::Delta {
+        names.extend([
+            "attn_qkv.weight", "attn_gate.weight", "ssm_beta.weight", "ssm_alpha.weight",
+            "ssm_dt.bias", "ssm_a", "ssm_conv1d.weight", "ssm_norm.weight", "ssm_out.weight",
+        ]);
+    } else {
+        names.extend([
+            "attn_q.weight", "attn_k.weight", "attn_v.weight",
+            "attn_q_norm.weight", "attn_k_norm.weight", "attn_output.weight",
+        ]);
+    }
+    names.extend(["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"]);
+    names
+}
+
+fn build_dense_stream(m: &Model<'_>, gpu: &dyn Backend, resident_layers: usize) -> anyhow::Result<(DenseStream, HashMap<(usize, &'static str), GpuTensor>)> {
+    let c = &m.cfg;
+    ensure!(resident_layers < c.n_layer && !c.is_moe() && c.hc_n == 0 && c.mhc_streams == 0 && c.n_embd_ple == 0,
+        "dense layer streaming requires a dense model with resident_layers < n_layer");
+    let mut packed_layers = Vec::with_capacity(c.n_layer - resident_layers);
+    let mut specs = Vec::new();
+    let mut max_bytes = 0usize;
+    for il in resident_layers..c.n_layer {
+        let mut bytes = Vec::new();
+        for name in stream_layer_tensors(c, il) {
+            let t = m.w.layer(il, name)?;
+            let off = bytes.len().next_multiple_of(STREAM_ALIGN);
+            bytes.resize(off, 0);
+            let ty = crate::backend::upload_type(t.ty);
+            let raw_len = if ty == GgmlType::F32 && t.ty == GgmlType::F16 {
+                let mut f = vec![0f32; t.rows * t.cols];
+                crate::quant::dequant_row(GgmlType::F16, t.data, &mut f);
+                for v in f { bytes.extend_from_slice(&v.to_le_bytes()); }
+                4 * t.rows * t.cols
+            } else {
+                bytes.extend_from_slice(t.data);
+                t.data.len()
+            };
+            specs.push((il, name, off, ty, t.rows, t.cols, raw_len, t.scale));
+        }
+        max_bytes = max_bytes.max(bytes.len().next_multiple_of(STREAM_ALIGN));
+        packed_layers.push(bytes);
+    }
+    let buf = gpu.alloc(max_bytes.max(STREAM_ALIGN))?;
+    let mut map = HashMap::with_capacity(specs.len());
+    for (il, name, off, ty, rows, cols, len, scale) in specs {
+        let gt = GpuTensor::new(ty, rows, cols, Buf::new(buf.addr() + off as u64, len, buf.clone())).with_scale(scale);
+        map.insert((il, name), gt);
+    }
+    Ok((DenseStream {
+        resident_layers,
+        buf,
+        layers: packed_layers,
+        htod_bytes: std::cell::Cell::new(0),
+        htod_transfers: std::cell::Cell::new(0),
+    }, map))
+}
+
 struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: Option<[HcRead; 2]>, mhc: Option<(u8, MhcRouter, MhcRouter)>, ple: Option<Ple>, mixer: Mixer, ffn: Ffn }
 
 /// MTP draft head: the `nextn` block (layer n_layer) with its own KV cache and CPU worker.
@@ -746,6 +818,8 @@ pub struct GpuModel<'a> {
     next: Option<Box<GpuModel<'a>>>,
     /// The VRAM this part's load left free (`--vram-margin`): what `vram_reserve(None)` keeps free again.
     vram_margin: usize,
+    /// Optional synchronous dense layer streaming state (`resident_layers < n_layer`).
+    stream: Option<DenseStream>,
     /// The current slot (`load_slots`), whose state the other methods use, and the others' (entry `cur` is stale).
     cur: usize,
     seqs: Vec<Seq>,
@@ -859,15 +933,42 @@ mod pascal;
 impl<'a> GpuModel<'a> {
     /// Open the explicit single-device RS05/RS06 Bonsai profile. The ordinary backend is never tried.
     pub fn load_pascal(m: &'a Model<'a>, device: usize, ctx: usize, chunk: usize, vram_margin: usize) -> anyhow::Result<Self> {
+        Self::load_pascal_with_streaming(m, device, ctx, chunk, vram_margin, None)
+    }
+
+    /// Open the Pascal Bonsai profile, optionally streaming layers `resident_layers..n_layer` synchronously from host RAM.
+    pub fn load_pascal_with_streaming(m: &'a Model<'a>, device: usize, ctx: usize, chunk: usize, vram_margin: usize, resident_layers: Option<usize>) -> anyhow::Result<Self> {
         pascal::check_bonsai(m, ctx, chunk)?;
+        if let Some(k) = resident_layers {
+            pascal::check_streaming(m, k)?;
+        }
+        let stream_resident = resident_layers.filter(|&k| k < m.cfg.n_layer);
         let gpu = Box::new(crate::cuda::Gpu::new_pascal(device)?);
         let (free0, total0) = gpu.mem_info()?;
         pascal::check_vram_budget(free0, total0, vram_margin.saturating_add(pascal::kv_bytes(m, ctx)), ctx, "pre-load")?;
-        let mut model = Self::load(m, gpu, ctx, chunk, vram_margin, 0)?;
+        let mut model = Self::load_part_with_stream(m, gpu, ctx, chunk, vram_margin, 0, 0..m.cfg.n_layer, 1, None, stream_resident)?;
         let (free, total) = model.gpu.mem_info()?;
         pascal::check_vram_budget(free, total, vram_margin, ctx, "loaded")?;
         model.short = 1;
         Ok(model)
+    }
+
+    /// `(resident_layers, total_layers, stream_buf_bytes, htod_bytes, htod_transfers)` when dense streaming is active.
+    pub fn stream_stats(&self) -> Option<(usize, usize, usize, u64, u64)> {
+        self.stream.as_ref().map(|s| (s.resident_layers, self.m.cfg.n_layer, s.buf.len(), s.htod_bytes.get(), s.htod_transfers.get()))
+    }
+
+    /// Synchronously copy streamed layer `il` into the reusable GPU buffer before executing it.
+    pub(super) fn stage_stream_layer(&self, il: usize) -> anyhow::Result<()> {
+        let Some(ds) = &self.stream else { return Ok(()) };
+        if il < ds.resident_layers { return Ok(()); }
+        let bytes = &ds.layers[il - ds.resident_layers];
+        self.gpu.sync()?;
+        self.gpu.htod(bytes, &ds.buf, 0)?;
+        self.gpu.sync()?;
+        ds.htod_bytes.set(ds.htod_bytes.get() + bytes.len() as u64);
+        ds.htod_transfers.set(ds.htod_transfers.get() + 1);
+        Ok(())
     }
 
     /// `chunk`: prefill batch in tokens (0 = no batched prefill). `mtp`: load the MTP draft head (needs `nextn`).
@@ -951,6 +1052,10 @@ impl<'a> GpuModel<'a> {
     }
 
     fn load_part(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>) -> anyhow::Result<GpuModel<'a>> {
+        Self::load_part_with_stream(m, gpu, ctx, chunk, vram_margin, k, range, ns, auto, None)
+    }
+
+    fn load_part_with_stream(m: &'a Model<'a>, gpu: Box<dyn Backend>, ctx: usize, chunk: usize, vram_margin: usize, k: usize, range: std::ops::Range<usize>, ns: usize, auto: Option<(usize, usize)>, stream_resident: Option<usize>) -> anyhow::Result<GpuModel<'a>> {
         ensure!((1..=255).contains(&ns), "--parallel {ns}: 1 to 255 slots");
         let last = range.end == m.cfg.n_layer;
         if let Some(t) = m.w.g.tensors.values().find(|t| !cpu_only(&t.name)
@@ -979,8 +1084,18 @@ impl<'a> GpuModel<'a> {
             }
             _ => chunk,
         };
+        let (dense_stream, stream_tensors) = match stream_resident {
+            Some(res) => {
+                let (ds, map) = build_dense_stream(m, &*gpu, res)?;
+                (Some(ds), map)
+            }
+            None => (None, HashMap::new()),
+        };
         let lt_cache = std::cell::RefCell::new(HashMap::<(usize, String), GpuTensor>::new());
         let lt = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {
+            if let Some(gt) = stream_tensors.get(&(il, s)) {
+                return Ok(gt.clone());
+            }
             let p = c.phys_layer.get(il).copied().unwrap_or(il);
             if p != il && !m.w.g.tensors.contains_key(&format!("blk.{il}.{s}")) {
                 if let Some(cached) = lt_cache.borrow().get(&(p, s.to_string())) {
@@ -1665,7 +1780,7 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin, stream: dense_stream,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
@@ -3315,6 +3430,7 @@ impl<'a> GpuModel<'a> {
                     }
                 }
             }
+            self.stage_stream_layer(il)?;
             res = self.layer(il, l, x, step, self.worker.as_ref(), nt, res, gq, from == Some(il))?;
             if let Some(df) = &self.dflash {
                 if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {

@@ -49,6 +49,14 @@ pub(super) fn check_vram_budget(free: usize, total: usize, required_free: usize,
     Ok(())
 }
 
+/// Validate dense layer streaming configuration for Pascal.
+pub(super) fn check_streaming(m: &Model<'_>, resident_layers: usize) -> anyhow::Result<()> {
+    ensure!(resident_layers <= m.cfg.n_layer,
+        "Pascal dense streaming: --pascal-resident-layers {resident_layers} exceeds model layer count {}",
+        m.cfg.n_layer);
+    Ok(())
+}
+
 /// Validate the whole range before the first layer can write K/V or update recurrent state.
 pub(super) fn check_kv(model: &GpuModel<'_>, tokens: usize) -> anyhow::Result<()> {
     let end = model.pos.checked_add(tokens).context("Pascal KV position overflow")?;
@@ -522,6 +530,66 @@ mod tests {
         drop(model);
         drop(gguf);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rs07_a_streaming_rejects_resident_layers_over_n_layer() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs07_a_cfg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("bonsai-stream.gguf");
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts::default())?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        for k in [0usize, 12, 18, 24] {
+            super::check_streaming(&model, k)?;
+        }
+        assert!(super::check_streaming(&model, 25).is_err());
+        drop(model);
+        drop(gguf);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the exact RS05-A GGUF, SM 6.1, and the Lenovo CUDA environment"]
+    fn rs07_a_dense_streaming_profiles() -> anyhow::Result<()> {
+        let path = std::env::var("RS05_B_GGUF").context("set RS05_B_GGUF to the verified RS05-A model")?;
+        let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
+        let model = Model::load(&gguf)?;
+        let prompt: Vec<u32> = (33..=97).collect();
+        let decode = [100, 101, 102, 103];
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i).unwrap();
+
+        let mut baseline_logits = Vec::new();
+        for (label, resident) in [("baseline_24", 24usize), ("streaming_a_18_6", 18), ("streaming_b_12_12", 12)] {
+            let mut gpu = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(resident))?;
+            gpu.gpu.sync()?;
+            let (free, total) = gpu.gpu.mem_info()?;
+            eprintln!("{label}: loaded used {} B, free {free} B, total {total} B", total - free);
+
+            let t0 = Instant::now();
+            let pf = gpu.prefill(&prompt)?;
+            let pf_ms = t0.elapsed().as_secs_f64() * 1e3;
+            gpu.save_state()?;
+            let t1 = Instant::now();
+            let mut rows = vec![pf];
+            for tok in decode { rows.push(gpu.step(tok)?); }
+            let dec_ms = t1.elapsed().as_secs_f64() * 1e3;
+            gpu.restore_state()?;
+            let replay = gpu.step(decode[0])?;
+            compare(&format!("{label} restore/replay"), &replay, &rows[1], 1e-6, 1e-5)?;
+            eprintln!("{label}: prefill {:.3} ms, decode {:.3} ms, stats {:?}", pf_ms, dec_ms, gpu.stream_stats());
+
+            if resident == 24 {
+                baseline_logits = rows;
+            } else {
+                for (i, (got, base)) in rows.iter().zip(&baseline_logits).enumerate() {
+                    compare(&format!("{label} row {i} vs baseline"), got, base, 1e-4, 1e-3)?;
+                    assert_eq!(argmax(got), argmax(base), "{label} row {i} argmax mismatch");
+                }
+            }
+        }
         Ok(())
     }
 }
