@@ -43,3 +43,9 @@
 - Document unrelated defects separately.
 - Record changes, verification results, limitations, and GO/NO-GO in `docs/pascal/`.
 - Stop for review before starting the next stage.
+## Test Policy
+
+- Use `tools/pascal-test.sh` (details: `docs/RS-TEST.md`). Levels: `fast` (check + CPU unit tests, every change), `targeted` (plus GPU tests of the touched component), `hardware` (plus one Bonsai 2B Q2_0 run), `acceptance` (plus sanitizers, control logit `cmp`, llama.cpp, negative CLI checks; for stage completion or upstream integration).
+- Run exact tests (`--exact`), never the full suite. Reuse one build directory and CUDA cache per revision; use a fresh cache only for module-load tests.
+- Sanitizers and Racecheck only at acceptance, or when kernel synchronization/shared memory changed.
+- CPU results never replace hardware results. Do not relax tolerances. Record times in the stage report.
