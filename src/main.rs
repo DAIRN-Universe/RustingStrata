@@ -254,6 +254,9 @@ struct Engine {
     /// Prompts shorter than this skip the batched prefill [default: from `strata calibrate`, else 32].
     #[arg(long)]
     short: Option<usize>,
+    /// Experimental Pascal dense layer streaming: keep only the first N layers resident in VRAM.
+    #[arg(long)]
+    pascal_resident_layers: Option<usize>,
     /// Run on the CPU when no GPU backend opens (the bare `strata` launch).
     #[arg(skip)]
     cpu_fallback: bool,
@@ -561,6 +564,10 @@ impl Runner<'_> {
                 else if st.all_fast { format!("fast path on, {}/{} experts resident", st.resident, st.total) }
                 else { format!("fast path off, {}/{} experts resident", st.resident, st.total) };
             detail!("mailbox traffic: {} GPU writes, {} host routing reads ({mode})", sum(&|p| p.mailbox_writes.get()), sum(&|p| p.mailbox_reads.get()));
+            if let Some((res, total, buf_bytes, htod_bytes, htod_transfers)) = g.stream_stats() {
+                say!("Pascal dense layer H2D: {} B in {} transfers ({res}/{total} resident, {} KB buffer)",
+                    htod_bytes, htod_transfers, buf_bytes >> 10);
+            }
             for p in g.parts() { if let Some(c) = &p.cache { c.save_profile()?; } }
         }
         Ok(())
@@ -828,7 +835,7 @@ impl Engine {
                 Some(ChunkArg::Fixed(n)) => n,
                 Some(ChunkArg::Dynamic) => anyhow::bail!("experimental Pascal requires a fixed --chunk, not dynamic"),
             };
-            let g = GpuModel::load_pascal(m, self.device[0], self.ctx, chunk, margin)?;
+            let g = GpuModel::load_pascal_with_streaming(m, self.device[0], self.ctx, chunk, margin, self.pascal_resident_layers, self.ram_cap())?;
             say!("Pascal model status Compatible (ctx {}, chunk {chunk}, FP16 KV, one slot)", self.ctx);
             return Ok(Runner::Gpu(Box::new(g)));
         }
@@ -2230,8 +2237,26 @@ fn check_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reject Pascal-only experimental CLI flags unless `STRATA_EXPERIMENTAL_PASCAL=1` is active.
+fn check_non_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
+    let engine = match cmd {
+        Cmd::Generate { engine, .. }
+        | Cmd::Score { engine, .. }
+        | Cmd::Chat { engine, .. }
+        | Cmd::Serve { engine, .. }
+        | Cmd::Bench { engine, .. }
+        | Cmd::Perplexity { engine, .. } => Some(engine),
+        _ => None,
+    };
+    if let Some(engine) = engine {
+        anyhow::ensure!(engine.pascal_resident_layers.is_none(),
+            "--pascal-resident-layers requires STRATA_EXPERIMENTAL_PASCAL=1");
+    }
+    Ok(())
+}
+
 fn run(cmd: Cmd) -> anyhow::Result<()> {
-    if experimental_pascal() { check_pascal_cmd(&cmd)?; }
+    if experimental_pascal() { check_pascal_cmd(&cmd)?; } else { check_non_pascal_cmd(&cmd)?; }
     // The CPU kernels are chosen at compile time. A build without AVX2 (RUSTFLAGS in the environment replaces
     // .cargo/config.toml's target-cpu=native) runs MoE experts that miss the VRAM cache about 10x slower (#44).
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
@@ -6500,6 +6525,38 @@ mod flag_tests {
             super::Cli::try_parse_from(["rustingstrata", "serve", "--gpu", "--open"]).unwrap().cmd else { unreachable!() };
         engine.cpu_fallback = true;
         assert!(super::check_pascal_cmd(&super::Cmd::Serve { model, models_dir, addr, api_key, mcp, open, host, engine }).is_err());
+    }
+
+    #[test]
+    fn rs07_a_pascal_streaming_flag_parses() {
+        use clap::Parser;
+        for args in [
+            vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "chat", "--model", "m.gguf", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0", "--pascal-resident-layers", "12"],
+            vec!["rustingstrata", "serve", "--gpu", "--backend", "cuda", "--ctx", "256", "--kv", "f16", "--mtp", "0", "--pascal-resident-layers", "18"],
+        ] {
+            let cmd = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
+            super::check_pascal_cmd(&cmd).unwrap();
+        }
+    }
+
+    #[test]
+    fn rs07_a_rejects_streaming_flag_without_opt_in() {
+        use clap::Parser;
+        for args in [
+            vec!["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "chat", "--model", "m.gguf", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "serve", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "score", "--model", "m.gguf", "--input", "in.txt", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "bench", "--model", "m.gguf", "--pascal-resident-layers", "18"],
+            vec!["rustingstrata", "perplexity", "--model", "m.gguf", "--file", "in.txt", "--pascal-resident-layers", "18"],
+        ] {
+            let cmd = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
+            let e = super::check_non_pascal_cmd(&cmd).unwrap_err().to_string();
+            assert!(e.contains("STRATA_EXPERIMENTAL_PASCAL=1"), "{e}");
+        }
+        let ok = super::Cli::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd.unwrap();
+        super::check_non_pascal_cmd(&ok).unwrap();
     }
 
     #[test]

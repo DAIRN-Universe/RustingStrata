@@ -44,9 +44,18 @@ fn pascal_q2_dequant() -> Result<()> {
 #[test]
 #[ignore = "requires SM 6.1"]
 fn pascal_hadamard() -> Result<()> {
-    let gpu = Gpu::new_pascal(0)?;
+    check_pascal_hadamard(512, 1024, 3)
+}
+
+#[test]
+#[ignore = "requires SM 6.1"]
+fn rs07_hadamard_4096() -> Result<()> {
+    check_pascal_hadamard(4096, 12288, 2)
+}
+
+fn check_pascal_hadamard(block: usize, n: usize, rows: usize) -> Result<()> {
+    let gpu = Gpu::new_pascal_profile(0, true, block)?;
     let g: &dyn Backend = &gpu;
-    let (block, n, rows) = (512, 1024, 3);
     let signs: Vec<_> = (0..n).map(|i| if i % 5 < 2 { -1.0 } else { 1.0 }).collect();
     let sign = g.zeros::<f32>(n)?;
     g.put(&signs, &sign, 0)?;
@@ -118,10 +127,20 @@ fn pascal_conv_fifo() -> Result<()> {
 #[test]
 #[ignore = "requires SM 6.1"]
 fn pascal_delta_state() -> Result<()> {
+    check_pascal_delta_state(2, 4)
+}
+
+#[test]
+#[ignore = "requires SM 6.1"]
+fn rs07_delta_state_16_32() -> Result<()> {
+    check_pascal_delta_state(16, 32)
+}
+
+fn check_pascal_delta_state(nk: usize, nv: usize) -> Result<()> {
     let gpu = Gpu::new_pascal(0)?;
     let g: &dyn Backend = &gpu;
     // dk=128 stages 16 tokens. Include a partial second stage and all eight warps.
-    let (nk, nv, dk, dv, t) = (2, 4, 128, 128, 19);
+    let (dk, dv, t) = (128, 128, 19);
     let (width, output_width, state_len) = (2 * nk * dk + nv * dv, nv * dv, nv * dv * dk);
     let y: Vec<_> = xs(t * width).into_iter().map(|v| v * 0.05).collect();
     let beta: Vec<_> = xs(t * nv + 7)[7..].iter().map(|v| 0.5 + v * 0.2).collect();

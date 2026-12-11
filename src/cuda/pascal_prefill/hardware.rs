@@ -364,7 +364,7 @@ fn check_case(
 #[test]
 #[ignore = "requires the experimental SM 6.1 CUDA backend"]
 fn rs05_b_bonsai_attention_dispatch() -> anyhow::Result<()> {
-    check_bonsai_attention_dispatch(&Gpu::new_pascal(0)?, 256)
+    check_bonsai_attention_dispatch(&Gpu::new_pascal(0)?, 256, 8, 2)
 }
 
 #[test]
@@ -373,15 +373,79 @@ fn rs06_h_checks_bonsai_dispatch_extended_context() -> anyhow::Result<()> {
     let gpu = Gpu::new_pascal(0)?;
     // Three rows ending at 257 cross the former 256-row cutoff.
     for ctx in [257, 512, 1024, 2048, 4096] {
-        check_bonsai_attention_dispatch(&gpu, ctx)?;
+        check_bonsai_attention_dispatch(&gpu, ctx, 8, 2)?;
     }
     Ok(())
 }
 
-fn check_bonsai_attention_dispatch(g: &dyn crate::backend::Backend, ctx: usize) -> anyhow::Result<()> {
+#[test]
+#[ignore = "requires the experimental SM 6.1 CUDA backend"]
+fn rs07_checks_16_4_model_dispatch() -> anyhow::Result<()> {
+    let gpu = Gpu::new_pascal_profile(0, true, 4096)?;
+    for ctx in [33, 256, 257, 512, 1024, 2048, 4096] {
+        check_bonsai_attention_dispatch(&gpu, ctx, 16, 4)?;
+        check_rs07_fused_rope(&gpu, ctx - 1)?;
+    }
+    Ok(())
+}
+
+fn check_rs07_fused_rope(g: &dyn crate::backend::Backend, pos: usize) -> anyhow::Result<()> {
+    let (nh, nkv, hd, n_rot) = (16, 4, 256, 64);
+    let (eps, base) = (1e-6, 10_000_000.0);
+    let stride = nkv * hd;
+    let mut q = xs(2 * nh * hd);
+    for head in q.chunks_exact_mut(2 * hd) { head[hd..].fill(f32::NAN); }
+    let k = xs(stride + 7).split_off(7);
+    let v = xs(stride + 11).split_off(11);
+    let norm: Vec<f32> = (0..hd).map(|i| 0.5 + i as f32 / hd as f32).collect();
+    let put = |data: &[f32]| -> anyhow::Result<_> {
+        let buf = g.zeros::<f32>(data.len())?;
+        g.put(data, &buf, 0)?;
+        Ok(buf)
+    };
+    let (dq, dk, dv, norm_device) = (put(&q)?, put(&k)?, put(&v)?, put(&norm)?);
+    let qo = put(&vec![f32::NAN; nh * hd + 1])?;
+    let ko = put(&vec![f32::NAN; stride + 1])?;
+    let (kc, vc) = (g.zeros::<u16>((pos + 2) * stride)?, g.zeros::<u16>((pos + 2) * stride)?);
+    let step = g.zeros::<i32>(2)?;
+    g.put(&[pos as i32, 0], &step, 0)?;
+    g.rms_norm_rope_qk(dq.addr(), 2 * hd, norm_device.addr(), qo.addr(), nh, nh,
+        dk.addr(), norm_device.addr(), ko.addr(), nkv, nkv, hd, eps, n_rot, step.addr(), base,
+        dv.addr(), kc.addr(), vc.addr())?;
+    let reference = |input: &[f32], row: usize| -> Vec<f32> {
+        input.chunks_exact(row).flat_map(|row| {
+            let scale = (row[..hd].iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / hd as f64 + f64::from(eps)).sqrt().recip();
+            let mut out: Vec<_> = row[..hd].iter().zip(&norm).map(|(&x, &w)| f64::from(x) * scale * f64::from(w)).collect();
+            for i in 0..n_rot / 2 {
+                let theta = pos as f64 * f64::from(base).powf(-2.0 * i as f64 / n_rot as f64);
+                let (sin, cos) = theta.sin_cos();
+                let j = i + n_rot / 2;
+                (out[i], out[j]) = (out[i] * cos - out[j] * sin, out[i] * sin + out[j] * cos);
+            }
+            out.into_iter().map(|x| x as f32)
+        }).collect()
+    };
+    let q_out = g.get::<f32>(&qo, 0, nh * hd + 1)?;
+    let k_out = g.get::<f32>(&ko, 0, stride + 1)?;
+    for (actual, expected) in [(&q_out, reference(&q, 2 * hd)), (&k_out, reference(&k, hd))] {
+        let (body, canary) = actual.split_at(expected.len());
+        ensure!(canary[0].is_nan() && body.iter().all(|x| x.is_finite())
+            && rel_l2(body, &expected) <= DECODE_REL_L2_TOLERANCE, "16/4 fused RoPE at position {pos}");
+    }
+    for (cache, expected) in [(&kc, &k_out[..stride]), (&vc, &v[..])] {
+        let actual = g.get::<u16>(cache, 0, (pos + 2) * stride)?;
+        let (prefix, tail) = actual.split_at(pos * stride);
+        let (row, suffix) = tail.split_at(stride);
+        ensure!(prefix.iter().chain(suffix).all(|&x| x == 0), "16/4 fused KV wrote outside position {pos}");
+        ensure!(row == fp16_bits(expected), "16/4 fused KV bits at position {pos}");
+    }
+    Ok(())
+}
+
+fn check_bonsai_attention_dispatch(g: &dyn crate::backend::Backend, ctx: usize, nh: usize, nkv: usize) -> anyhow::Result<()> {
     use crate::backend::PrefillLengths;
 
-    let (nh, nkv, hd, queries) = (8, 2, 256, 3);
+    let (hd, queries) = (256, 3);
     let (q_stride, kv_stride) = (nh * hd, nkv * hd);
     let start = ctx - queries;
     let scale = 0.0625;
@@ -444,6 +508,6 @@ fn check_bonsai_attention_dispatch(g: &dyn crate::backend::Backend, ctx: usize) 
         "decode did not use the fixed one-head split layout");
     let err = rel_l2(&got[..q_stride], &last);
     ensure!(err <= DECODE_REL_L2_TOLERANCE, "Pascal decode: relative L2 {err:e}");
-    eprintln!("RS05-B: gated 8/2/256 prefill and decode at end of {ctx}-row KV, decode relative L2 {err:e}");
+    eprintln!("gated {nh}/{nkv}/{hd} prefill and decode at end of {ctx}-row KV, decode relative L2 {err:e}");
     Ok(())
 }

@@ -104,11 +104,14 @@ host() {
   for name in rs06_a_allows_compatible_profile_with_other_name_and_size \
       rs06_a_rejects_incompatible_arch_geometry_and_tensors rs06_h_checks_model_capabilities_before_cuda \
       rs06_h_allows_compatible_dense_geometry_with_different_model_dimensions \
-      rs06_h_checks_linear_kv_context_boundaries rs06_b_allows_ctx_512_to_4096_and_checks_vram_budget; do
+      rs06_h_checks_linear_kv_context_boundaries rs06_b_allows_ctx_512_to_4096_and_checks_vram_budget \
+      rs07_a_streaming_rejects_resident_layers_over_n_layer rs07_a_pack_dense_stream_layout_alignment_and_bounds \
+      rs07_classifies_unrecoverable_cuda_errors; do
     add lib "$model::$name"
   done
   for name in rs05_u2_pascal_gate_rejects_dynamic_chunk rs05_u2_pascal_gate_rejects_video \
-      rs06_a_pascal_gate_blocks_unapproved_commands rs06_b_pascal_gate_allows_chat_serve_interface_and_rejects_invalid_modes; do
+      rs06_a_pascal_gate_blocks_unapproved_commands rs06_b_pascal_gate_allows_chat_serve_interface_and_rejects_invalid_modes \
+      rs07_a_pascal_streaming_flag_parses rs07_a_rejects_streaming_flag_without_opt_in; do
     add cli "flag_tests::$name"
   done
 }
@@ -138,6 +141,9 @@ isolated() {
   kernel attention "$prefill::rs06_h_checks_prefill_then_decode"
   kernel prefill "$prefill::pascal_prefill_additional_kv_heads"
   kernel prefill "$prefill::pascal_attention_16_4"
+  kernel attention "$prefill::rs07_checks_16_4_model_dispatch"
+  kernel hadamard "$kernels::rs07_hadamard_4096"
+  kernel state "$kernels::rs07_delta_state_16_32"
   if [[ $group == attention-16-4 ]]; then
     kernel attention-16-4 "$prefill::pascal_attention_16_4"
   fi
@@ -152,6 +158,9 @@ safety() {
   kernel gemm "$cuda::rs03_d_executes_pascal_fma_gemm" "$tool" L3
   kernel hadamard "$kernels::pascal_hadamard" "$tool" L3
   kernel state "$kernels::pascal_delta_state" "$tool" L3
+  kernel attention "$prefill::rs07_checks_16_4_model_dispatch" "$tool" L3
+  kernel hadamard "$kernels::rs07_hadamard_4096" "$tool" L3
+  kernel state "$kernels::rs07_delta_state_16_32" "$tool" L3
   # These fixtures have no shared-memory exchange or barriers.
   case $tool in racecheck|synccheck) local selected=NA ;; *) local selected=$tool ;; esac
   kernel add "$cuda::rs03_b_executes_pascal_add" "$selected" L3

@@ -230,6 +230,15 @@ impl GpuModel<'_> {
     /// Run `tokens` from the current position; returns the logits after the last one. Short prompts (and models
     /// loaded without a prefill chunk) go through the decode step.
     pub fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+        self.check_stream_ready()?;
+        if self.stream.is_some() {
+            anyhow::ensure!(!tokens.is_empty() && tokens.len() <= self.ctx.saturating_sub(self.pos),
+                "Pascal prefill requires a nonempty prompt that fits the remaining context");
+        }
+        self.stream_operation(|model| model.prefill_inner(tokens))
+    }
+
+    fn prefill_inner(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
         let t0 = std::time::Instant::now();
         let fresh = self.pos == 0;
         if fresh { self.reset_shortlist(); }
@@ -245,10 +254,13 @@ impl GpuModel<'_> {
             }
             return Ok(logits);
         }
-        let r = self.prefill_with(tokens, &mut |_| Ok(()));
+        let r = self.prefill_with_inner(tokens, &mut |_| Ok(()));
         let done = self.pf_end().and_then(|rest| if rest { self.adapt_experts() } else { Ok(()) });
         let r = r?;
-        if let Err(e) = done { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); }
+        if let Err(e) = done {
+            if self.stream.is_some() { return Err(e); }
+            crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has");
+        }
         if fresh {
             self.ext_draft_sync_prompt(tokens)?;
         } else if self.tail().ext_draft.is_some() {
@@ -261,6 +273,15 @@ impl GpuModel<'_> {
     /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it may
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        self.check_stream_ready()?;
+        if self.stream.is_some() {
+            anyhow::ensure!(!tokens.is_empty() && tokens.len() <= self.ctx.saturating_sub(self.pos),
+                "Pascal prefill requires a nonempty prompt that fits the remaining context");
+        }
+        self.stream_operation(|model| model.prefill_with_inner(tokens, between))
+    }
+
+    fn prefill_with_inner(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
@@ -311,6 +332,8 @@ impl GpuModel<'_> {
         }
         let h = s.dense_head(h, 1)?;
         g.gemv(s.output.as_ref().unwrap(), h, s.logits.addr())?;
+        #[cfg(test)]
+        self.inject_stream_fault(super::StreamFault::ReadLogits)?;
         g.get::<f32>(&s.logits, 0, s.m.cfg.n_vocab)
     }
 
@@ -511,7 +534,12 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
-        let r = self.prefill_cached_body(tokens, sys, keep, between);
+        self.check_stream_ready()?;
+        if self.stream.is_some() {
+            anyhow::ensure!(sys <= keep && keep < tokens.len() && tokens.len() <= self.ctx,
+                "Pascal cached prefill requires a valid prefix and prompt within the context");
+        }
+        let r = self.stream_operation(|model| model.prefill_cached_body(tokens, sys, keep, between));
         if r.is_err() { let _ = self.pf_end(); }
         r
     }
@@ -537,8 +565,14 @@ impl GpuModel<'_> {
             }
         }
         let logits = self.prefill_with(&tokens[keep..], between)?;
-        let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
-        if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
+        let ended = self.pf_end();
+        let resting = if self.stream.is_some() { ended? } else {
+            ended.unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false })
+        };
+        if resting && let Err(e) = self.adapt_experts() {
+            if self.stream.is_some() { return Err(e); }
+            crate::say!("prefill buffer: {e:#}; the experts stay where they are");
+        }
         self.ext_draft_sync_prompt(tokens)?;
         if let Some(ng) = self.ngram.as_mut() { ng.begin(tokens); }
         self.reply_base = tokens.to_vec();
@@ -591,6 +625,7 @@ impl GpuModel<'_> {
     /// the jobs' slots are reset.
     pub fn prefill_slots(&mut self, jobs: &[(usize, u64, &[u32], usize, usize)], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<Vec<(Vec<f32>, usize)>> {
+        anyhow::ensure!(self.stream.is_none(), "Pascal layer streaming requires a single prefill sequence");
         let r = self.prefill_slots_run(jobs, between);
         if r.is_err() { for j in jobs { self.use_slot(j.0); self.reset()?; } }
         r
@@ -693,6 +728,7 @@ impl GpuModel<'_> {
     /// part are returned there instead of being handed to `next` (the pipelined prefill hands them on itself).
     fn prefill_chunk_to(&mut self, toks: &[u32], input: Option<(&[f32], &[f32])>, rows: Option<(&[usize], usize)>,
                         out: Option<&mut HandOut>) -> anyhow::Result<()> {
+        self.check_stream_ready()?;
         let chunk = match self.pf.as_ref() { Some(p) => p.chunk, None => anyhow::bail!("prefill pass without a prefill buffer") };
         anyhow::ensure!(toks.len() <= chunk, "prefill pass of {} tokens into a buffer of {chunk}", toks.len());
         let tl0 = std::time::Instant::now();
@@ -858,6 +894,7 @@ impl GpuModel<'_> {
                 Vec::new()
             };
             if il < c.n_layer {
+                self.stage_stream_layer(il)?;
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
                         for r in 0..t {
@@ -1011,6 +1048,8 @@ impl GpuModel<'_> {
                     } else {
                         g.batch(&mut || { scan()?; g.gemm_dense(gate, t, hm, ne, at(l.b), c.ssm_d_inner, sx | bf) })?;
                     }
+                    #[cfg(test)]
+                    self.inject_stream_fault(super::StreamFault::AfterRecurrent(il))?;
                     probe(&mut tr, "deltanet", &pf.slab, at(l.d), c.ssm_d_inner, t)?;
                     probe(&mut tr, "state", &s[self.cur], s[self.cur].addr(), s[self.cur].len() / 4, 1)?;
                     probe(&mut tr, "z", &pf.slab, at(l.b), c.ssm_d_inner, t)?;
@@ -1512,6 +1551,8 @@ impl GpuModel<'_> {
                 }
             }
             g.kick()?;
+            #[cfg(test)]
+            self.inject_stream_fault(super::StreamFault::BetweenLayers(il))?;
         }
         if let Some((timer, cpu_time)) = pending_timing {
             self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);

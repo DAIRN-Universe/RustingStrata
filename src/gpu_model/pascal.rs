@@ -1,23 +1,40 @@
 use super::{GpuModel, LayerKind, Mixer, Model};
 use anyhow::{Context, ensure};
-use crate::cuda::{PASCAL_MAX_CHUNK, PASCAL_MAX_CONTEXT, check_pascal_decode_admission, check_pascal_prefill_admission, check_pascal_q2_width, pascal_decode_partials};
+use crate::cuda::{PASCAL_MAX_CHUNK, PASCAL_MAX_CONTEXT, check_pascal_model_attention, check_pascal_q2_width, pascal_decode_partials};
 use crate::quant::GgmlType;
 
+/// Driver failures that leave the CUDA context unusable for further inference.
+pub(super) fn cuda_context_lost(error: &anyhow::Error) -> bool {
+    use cudarc::driver::{result::DriverError, sys::CUresult::*};
+    error.chain().filter_map(|cause| cause.downcast_ref::<DriverError>()).any(|error| {
+        matches!(error.0, CUDA_ERROR_ECC_UNCORRECTABLE | CUDA_ERROR_ILLEGAL_ADDRESS |
+            CUDA_ERROR_LAUNCH_TIMEOUT | CUDA_ERROR_CONTEXT_IS_DESTROYED | CUDA_ERROR_ASSERT |
+            CUDA_ERROR_HARDWARE_STACK_ERROR | CUDA_ERROR_ILLEGAL_INSTRUCTION |
+            CUDA_ERROR_MISALIGNED_ADDRESS | CUDA_ERROR_INVALID_ADDRESS_SPACE |
+            CUDA_ERROR_INVALID_PC | CUDA_ERROR_LAUNCH_FAILED | CUDA_ERROR_NVLINK_UNCORRECTABLE)
+    })
+}
+
 /// Check the complete model path before opening CUDA or allocating model buffers.
-pub(super) fn check_model(m: &Model<'_>, ctx: usize, chunk: usize) -> anyhow::Result<usize> {
+#[cfg(test)]
+fn check_model(m: &Model<'_>, ctx: usize, chunk: usize) -> anyhow::Result<usize> {
+    check_model_profile(m, ctx, chunk, false)
+}
+
+pub(super) fn check_model_profile(m: &Model<'_>, ctx: usize, chunk: usize, validate: bool) -> anyhow::Result<usize> {
     ensure!((4..=PASCAL_MAX_CONTEXT).contains(&ctx)
         && (4..=PASCAL_MAX_CHUNK.min(ctx)).contains(&chunk) && chunk.is_multiple_of(4),
         "experimental Pascal CUDA requires context in 4..={PASCAL_MAX_CONTEXT} and a chunk divisible by 4 in 4..=min({PASCAL_MAX_CHUNK}, context)");
     let c = &m.cfg;
     let g = m.w.g;
-    ensure!(!c.is_moe() && c.n_expert == 0, "MoE is unsupported on experimental Pascal CUDA");
+    ensure!(!c.is_moe() && c.n_expert_used == 0 && c.n_ff_exp == 0 && c.n_ff_shexp == 0,
+        "MoE is unsupported on experimental Pascal CUDA");
     ensure!(c.hc_n == 0 && c.mhc_streams == 0 && c.n_embd_ple == 0
         && c.idx_top_k == 0 && !c.attn_sinks && c.n_swa == 0 && !c.swa.iter().any(|&s| s)
         && c.n_nextn == 0 && c.eagle3.is_none() && c.dflash.is_none() && m.draft_model.is_none() && m.loras.is_empty()
         && m.w.aux_g.is_none() && m.w.built.is_empty(),
         "experimental Pascal CUDA does not support attention extensions, adapters or drafts");
-    check_pascal_decode_admission(c.n_head, c.n_head_kv, c.head_dim)?;
-    check_pascal_prefill_admission(c.n_head, c.n_head_kv, c.head_dim)?;
+    check_pascal_model_attention(c.n_head, c.n_head_kv, c.head_dim, validate)?;
     if let Some(value_dim) = g.meta.get(&format!("{}.attention.value_length", c.arch)) {
         ensure!(value_dim.as_u64() == Some(c.head_dim as u64),
             "experimental Pascal CUDA requires equal key and value head widths");
@@ -33,10 +50,10 @@ pub(super) fn check_model(m: &Model<'_>, ctx: usize, chunk: usize) -> anyhow::Re
             .all(|key| !std::env::var_os(key).is_some_and(|v| v != "0")),
         "experimental Pascal CUDA does not support CPU experts, host/growing/windowed KV or speculative snapshots");
 
-    check_dense_model(m)
+    check_dense_model(m, validate)
 }
 
-fn check_dense_model(m: &Model<'_>) -> anyhow::Result<usize> {
+fn check_dense_model(m: &Model<'_>, validate: bool) -> anyhow::Result<usize> {
     let c = &m.cfg;
     let g = m.w.g;
     ensure!(c.arch == "qwen35", "experimental Pascal CUDA supports the dense qwen35 execution path");
@@ -46,13 +63,17 @@ fn check_dense_model(m: &Model<'_>) -> anyhow::Result<usize> {
     ensure!(c.eps.is_finite() && c.eps > 0.0, "invalid Pascal RMSNorm epsilon");
 
     let ssm = (c.ssm_n_group, c.ssm_dt_rank, c.ssm_d_state, c.ssm_d_inner, c.ssm_conv);
-    ensure!((ssm == (16, 16, 128, 2048, 4) && !c.k_interleave)
+    let supported_ssm = ssm == (16, 16, 128, 2048, 4) || validate && ssm == (16, 32, 128, 4096, 4);
+    ensure!((supported_ssm && !c.k_interleave)
         || (ssm == (0, 0, 0, 0, 0) && !c.layers.contains(&LayerKind::Delta)),
         "unvalidated Pascal DeltaNet geometry or convolution");
-    ensure!(c.hadamard.as_ref().is_some_and(|h| h.dense && h.block == 512)
-        && g.meta.get("prism.hadamard.version").and_then(|v| v.as_u64()) == Some(2)
+    let version = g.meta.get("prism.hadamard.version").and_then(|v| v.as_u64());
+    let separate_head = g.tensors.contains_key("output.weight");
+    ensure!(c.hadamard.as_ref().is_some_and(|h| h.dense &&
+            ((version == Some(2) && h.block == 512 && !separate_head) ||
+                (validate && version == Some(1) && (2..=4096).contains(&h.block) && separate_head)))
         && g.meta.get("prism.hadamard.sign_mode").and_then(|v| v.as_str()) == Some("explicit"),
-        "experimental Pascal CUDA requires tied dense Hadamard v2 with explicit signs and 512-wide blocks");
+        "unvalidated Pascal dense Hadamard layout or output head");
     super::check_gpu_dense_hadamard_widths(c)?;
     for width in [c.n_embd, c.n_ff] {
         // These widths feed both Hadamard and the Q2_0 GEMV/GEMM paths.
@@ -64,6 +85,86 @@ fn check_dense_model(m: &Model<'_>) -> anyhow::Result<usize> {
         "Pascal vocabulary exceeds the CUDA logits buffer indexing range");
 
     check_dense_inventory(m)
+}
+
+pub(super) fn check_streaming(m: &Model<'_>, resident: usize) -> anyhow::Result<()> {
+    ensure!(resident <= m.cfg.n_layer, "Pascal resident layer count {resident} exceeds {}", m.cfg.n_layer);
+    Ok(())
+}
+
+pub(super) struct Budget {
+    resident_weights: usize,
+    lm_head: usize,
+    staging: usize,
+    packed_host: usize,
+    mapped_host: usize,
+    host_scratch: usize,
+    kv: usize,
+    recurrent: usize,
+    scratch: usize,
+    margin: usize,
+}
+
+impl Budget {
+    pub(super) fn host_bytes(&self) -> anyhow::Result<usize> {
+        [self.packed_host, crate::cuda::PASCAL_PINNED_BYTES, self.host_scratch, self.recurrent, self.recurrent]
+            .into_iter().try_fold(0usize, |n, bytes|
+                n.checked_add(bytes).context("Pascal host budget exceeds the byte range"))
+    }
+
+    pub(super) fn runtime_reserve(&self) -> anyhow::Result<usize> {
+        self.margin.checked_add(self.recurrent)
+            .and_then(|n| n.checked_add(crate::cuda::PASCAL_RUNTIME_BYTES))
+            .context("Pascal runtime reserve exceeds the byte range")
+    }
+
+    pub(super) fn required(&self) -> anyhow::Result<usize> {
+        [self.resident_weights, self.lm_head, self.staging, self.kv, self.recurrent, self.scratch]
+            .into_iter().try_fold(self.runtime_reserve()?, |n, bytes|
+                n.checked_add(bytes).context("Pascal VRAM budget exceeds the byte range"))
+    }
+
+    pub(super) fn log(&self, free: usize, total: usize) {
+        crate::say!(
+            "Pascal budget (bytes): resident layers/norm {}, LM head {}, staging {}, KV {}, recurrent {} + {} saved, model scratch {}, CUDA runtime reserve {}, margin {}; free {} / {} after CUDA init",
+            self.resident_weights, self.lm_head, self.staging, self.kv, self.recurrent, self.recurrent,
+            self.scratch, crate::cuda::PASCAL_RUNTIME_BYTES, self.margin, free, total);
+        crate::say!(
+            "Pascal host budget (bytes): packed weights {}, CUDA pinned ring {}, activation I/O {}, system-state reserve 2 x {}, file-backed GGUF {}; excludes allocator and tokenizer overhead",
+            self.packed_host, crate::cuda::PASCAL_PINNED_BYTES, self.host_scratch, self.recurrent, self.mapped_host);
+    }
+}
+
+pub(super) fn budget(m: &Model<'_>, ctx: usize, chunk: usize, weights: usize, resident: usize, margin: usize) -> anyhow::Result<Budget> {
+    let c = &m.cfg;
+    let embedding = m.w.get("token_embd.weight")?.data.len();
+    let separate_head = m.w.g.tensors.contains_key("output.weight");
+    let lm_head = if separate_head {
+        m.w.get("output.weight")?.data.len()
+    } else {
+        embedding
+    };
+    let (mut omitted, mut staging, mut packed_host) = (embedding + if separate_head { lm_head } else { 0 }, 0, 0usize);
+    for il in resident..c.n_layer {
+        for name in super::stream_layer_tensors(c, il) {
+            omitted += m.w.layer(il, name)?.data.len();
+        }
+        let bytes = super::stream_layer_bytes(m, il)?;
+        packed_host = packed_host.checked_add(bytes).context("Pascal host weight budget overflow")?;
+        staging = staging.max(bytes);
+    }
+    let ke = c.n_expert_used.max(1);
+    let tmax = crate::cpu_worker::TMAX;
+    let scratch_elements: usize = super::decode_sizes(c, ke).into_iter().map(|(_, width)| (width * tmax).max(1)).sum();
+    let scratch = 4 * (scratch_elements + tmax * (2 * c.n_embd + c.n_vocab + 2 * ke + 5)
+        + c.n_embd + c.n_ff + c.ssm_d_inner + 8)
+        + super::prefill::Scratch::bytes_for(m, chunk);
+    Ok(Budget {
+        resident_weights: weights.checked_sub(omitted).context("Pascal resident weight accounting mismatch")?,
+        lm_head, staging, packed_host, mapped_host: m.w.g.mapped_len(),
+        host_scratch: 4 * (chunk * c.n_embd + c.n_vocab + c.n_embd + c.n_ff),
+        kv: kv_bytes(m, ctx), recurrent: recurrent_bytes(m), scratch, margin,
+    })
 }
 
 /// FP16 K/V cache bytes required by the attention layers for `ctx` tokens.
@@ -150,6 +251,9 @@ fn check_dense_inventory(m: &Model<'_>) -> anyhow::Result<usize> {
     use GgmlType::{F32, Q2_0};
     check("token_embd.weight", Q2_0, &[embed, c.n_vocab as u64])?;
     check("output_norm.weight", F32, &[embed])?;
+    if g.tensors.contains_key("output.weight") {
+        check("output.weight", Q2_0, &[embed, c.n_vocab as u64])?;
+    }
     for (il, kind) in c.layers.iter().enumerate() {
         let mut layer = |name, ty, dims: &[u64]| check(&format!("blk.{il}.{name}"), ty, dims);
         for (name, dims) in [
@@ -741,4 +845,341 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn rs07_a_streaming_rejects_resident_layers_over_n_layer() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs07_a_cfg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("bonsai-stream.gguf");
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts::default())?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+        for k in [0usize, 12, 18, 24] {
+            super::check_streaming(&model, k)?;
+        }
+        assert!(super::check_streaming(&model, 25).is_err());
+        drop(model);
+        drop(gguf);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rs07_a_pack_dense_stream_layout_alignment_and_bounds() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("rs07_a_pack_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("bonsai-pack.gguf");
+        write_synthetic_bonsai_gguf(&path, &SyntheticOpts::default())?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        let model = Model::load(&gguf)?;
+
+        assert!(super::super::pack_dense_stream_layers(&model, 24).is_err());
+        let weights = check_model(&model, 256, 32)?;
+        let baseline = super::budget(&model, 256, 32, weights, 24, 256 << 20)?;
+        assert_eq!(baseline.staging, 0);
+        assert_eq!(baseline.packed_host, 0);
+        for (resident, expected_layers, expected_pass_bytes) in [(18usize, 6usize, 97_099_776usize), (12, 12, 196_328_448)] {
+            let packed = super::super::pack_dense_stream_layers(&model, resident)?;
+            assert_eq!(packed.resident_layers, resident);
+            assert_eq!(packed.layers.len(), expected_layers);
+            assert_eq!(packed.max_bytes, 16_892_928);
+            assert_eq!(packed.layers.iter().map(Vec::len).sum::<usize>(), expected_pass_bytes);
+            let budget = super::budget(&model, 256, 32, weights, resident, 256 << 20)?;
+            assert_eq!(budget.staging, packed.max_bytes);
+            assert_eq!(budget.packed_host, expected_pass_bytes);
+            let required = budget.required()?;
+            super::check_vram_budget(required, 2 << 30, required, 256, "stream plan")?;
+            assert!(super::check_vram_budget(required - 1, 2 << 30, required, 256, "stream plan").is_err());
+            for (idx, layer_bytes) in packed.layers.iter().enumerate() {
+                let il = resident + idx;
+                let want_len = if il % 4 == 3 { 14_764_032 } else { 16_892_928 };
+                assert_eq!(layer_bytes.len(), want_len, "layer {il} packed size");
+                assert!(layer_bytes.len() <= packed.max_bytes);
+                let mut prev_end = 0usize;
+                for s in packed.specs.iter().filter(|s| s.il == il) {
+                    assert_eq!(s.off % super::super::STREAM_ALIGN, 0, "blk.{il}.{} unaligned", s.name);
+                    assert!(s.off >= prev_end, "blk.{il}.{} overlaps prior tensor", s.name);
+                    let end = s.off.checked_add(s.len).expect("spec end overflow");
+                    assert!(end <= layer_bytes.len() && end <= packed.max_bytes, "blk.{il}.{} out of bounds", s.name);
+                    assert_eq!(&layer_bytes[s.off..end], model.w.layer(il, s.name)?.data);
+                    prev_end = end;
+                }
+            }
+        }
+
+        drop(model);
+        drop(gguf);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the exact RS05-A GGUF, SM 6.1, and the Lenovo CUDA environment"]
+    fn rs07_a_dense_streaming_profiles() -> anyhow::Result<()> {
+        let path = std::env::var("RS05_B_GGUF").context("set RS05_B_GGUF to the verified RS05-A model")?;
+        let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
+        let model = Model::load(&gguf)?;
+        let prompt: Vec<u32> = (33..=97).collect(); // 65 tokens = 32 + 32 + 1 (3 chunks)
+        let turn1: Vec<u32> = (33..=64).collect();  // 32 tokens
+        let mut turn2 = turn1[..24].to_vec();
+        turn2.extend(70..=85);                      // 24 reused + 16 new = 40 tokens
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();
+        let rss_status = || -> String {
+            std::fs::read_to_string("/proc/self/status").ok()
+                .map(|s| s.lines().filter(|l| l.starts_with("VmRSS:") || l.starts_with("VmHWM:")).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default()
+        };
+
+        let mut baseline_used = 0usize;
+        let mut prev_used = usize::MAX;
+        let mut baseline_greedy_tokens = Vec::new();
+        let mut baseline_greedy_logits = Vec::new();
+        let mut baseline_split_logits = Vec::new();
+        let mut baseline_turn1_logits = Vec::new();
+        let mut baseline_turn2_logits = Vec::new();
+
+        // Exact forward passes per profile:
+        // prefill 65 (3) + greedy decode 16 (16) + replay (1) + reset split prefill 17 + 48 (1 + 2)
+        // + cached turn1 keep=24 (1 + 1) + 2 decode (2) + cached turn2 reuse=24 keep=32 (1 + 1) = 29 passes.
+        const EXPECTED_PASSES: u64 = 29;
+        const STREAM_BUF_BYTES: usize = 16_892_928;
+
+        for (label, resident, min_vram_saved, pass_bytes) in [
+            ("baseline_24", 24usize, 0usize, 0u64),
+            ("streaming_a_18_6", 18, 64 << 20, 97_099_776),
+            ("streaming_b_12_12", 12, 150 << 20, 196_328_448),
+            ("streaming_all_0_24", 0, 300 << 20, 392_656_896),
+        ] {
+            let mut gpu = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(resident), None)?;
+            gpu.gpu.sync()?;
+            let (free, total) = gpu.gpu.mem_info()?;
+            let used = total - free;
+            eprintln!("{label}: loaded used {used} B, free {free} B, total {total} B | {}", rss_status());
+
+            let t0 = Instant::now();
+            let pf = gpu.prefill(&prompt)?;
+            let pf_ms = t0.elapsed().as_secs_f64() * 1e3;
+            gpu.save_state()?;
+
+            let t1 = Instant::now();
+            let mut greedy_tokens = Vec::with_capacity(16);
+            let mut greedy_logits = vec![pf];
+            for _ in 0..16 {
+                let tok = argmax(greedy_logits.last().unwrap());
+                greedy_tokens.push(tok);
+                greedy_logits.push(gpu.step(tok)?);
+            }
+            let dec_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+            gpu.restore_state()?;
+            let replay = gpu.step(greedy_tokens[0])?;
+            compare(&format!("{label} restore/replay"), &replay, &greedy_logits[1], 1e-6, 1e-5)?;
+
+            gpu.reset()?;
+            gpu.prefill(&prompt[..17])?;
+            let split_logits = gpu.prefill(&prompt[17..])?;
+            compare(&format!("{label} split vs full prefill"), &split_logits, &greedy_logits[0], 1e-4, 0.002)?;
+
+            gpu.reset()?;
+            let (t1_logits, reused1) = gpu.prefill_cached(&turn1, 0, 24)?;
+            assert_eq!(reused1, 0, "{label} turn1 reused");
+            let mut t1_tok = argmax(&t1_logits);
+            for _ in 0..2 {
+                let l = gpu.step(t1_tok)?;
+                t1_tok = argmax(&l);
+            }
+            let (t2_logits, reused2) = gpu.prefill_cached(&turn2, 0, 32)?;
+            assert_eq!(reused2, 24, "{label} turn2 must reuse 24 cached tokens");
+
+            eprintln!("{label}: prefill {:.3} ms, decode 16 tok {:.3} ms, stats {:?} | {}",
+                pf_ms, dec_ms, gpu.stream_stats(), rss_status());
+
+            if resident == 24 {
+                assert!(gpu.stream_stats().is_none(), "baseline must not activate DenseStream");
+                baseline_used = used;
+                baseline_greedy_tokens = greedy_tokens;
+                baseline_greedy_logits = greedy_logits;
+                baseline_split_logits = split_logits;
+                baseline_turn1_logits = t1_logits;
+                baseline_turn2_logits = t2_logits;
+            } else {
+                assert!(used < prev_used, "{label}: VRAM used {used} did not decrease below {prev_used}");
+                assert!(baseline_used.saturating_sub(used) >= min_vram_saved,
+                    "{label}: VRAM saving {} B < expected minimum {min_vram_saved} B", baseline_used.saturating_sub(used));
+                assert_eq!(greedy_tokens, baseline_greedy_tokens, "{label}: greedy token sequence mismatch");
+                for (i, (got, base)) in greedy_logits.iter().zip(&baseline_greedy_logits).enumerate() {
+                    compare(&format!("{label} greedy row {i} vs baseline"), got, base, 1e-6, 1e-5)?;
+                }
+                compare(&format!("{label} split prefill vs baseline"), &split_logits, &baseline_split_logits, 1e-6, 1e-5)?;
+                compare(&format!("{label} turn1 cached vs baseline"), &t1_logits, &baseline_turn1_logits, 1e-6, 1e-5)?;
+                compare(&format!("{label} turn2 cached vs baseline"), &t2_logits, &baseline_turn2_logits, 1e-6, 1e-5)?;
+
+                let (res, total_layers, buf_bytes, htod_bytes, htod_transfers) =
+                    gpu.stream_stats().context("expected active DenseStream stats")?;
+                assert_eq!((res, total_layers, buf_bytes), (resident, 24, STREAM_BUF_BYTES));
+                assert_eq!(htod_transfers, EXPECTED_PASSES * (24 - resident) as u64, "{label} H2D transfer count");
+                assert_eq!(htod_bytes, EXPECTED_PASSES * pass_bytes, "{label} H2D byte volume");
+            }
+            prev_used = used;
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires the pinned RS07 9B GGUF, SM 6.1 and the Lenovo CUDA environment"]
+    fn rs07_bonsai_9b_logits() -> anyhow::Result<()> {
+        let path = std::env::var("RS07_9B_GGUF").context("set RS07_9B_GGUF")?;
+        let output = std::env::var("RS07_9B_LOGITS").context("set RS07_9B_LOGITS to a new output file")?;
+        let resident = std::env::var("RS07_RESIDENT_LAYERS").map_or(Ok(12), |n| n.parse::<usize>())?;
+        let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
+        let model = Model::load(&gguf)?;
+        assert!(check_model(&model, 256, 32).is_err(), "9B requires the geometry validation profile");
+        let mut gpu = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(resident), None)?;
+        let prompt: Vec<u32> = (33..=97).collect();
+        let decode = [100, 101, 102, 103];
+        let memory = |gpu: &GpuModel<'_>, phase: &str| -> anyhow::Result<()> {
+            gpu.gpu.sync()?;
+            let (free, total) = gpu.gpu.mem_info()?;
+            ensure!(free >= 256 << 20, "{phase}: consumed the VRAM margin");
+            eprintln!("{phase}: VRAM {} B used, H2D {:?}", total - free, gpu.stream_stats());
+            Ok(())
+        };
+        memory(&gpu, "loaded")?;
+        let start = Instant::now();
+        let first = gpu.prefill(&prompt)?;
+        eprintln!("prefill 65 tokens: {:.3} ms", start.elapsed().as_secs_f64() * 1e3);
+        memory(&gpu, "prefill")?;
+        gpu.save_state()?;
+        let start = Instant::now();
+        let mut logits = vec![first];
+        for token in decode { logits.push(gpu.step(token)?); }
+        eprintln!("decode 4 tokens: {:.3} ms", start.elapsed().as_secs_f64() * 1e3);
+        memory(&gpu, "saved state and decode")?;
+
+        let pass_bytes = (resident..model.cfg.n_layer).try_fold(0u64, |total, il| {
+            super::super::stream_layer_bytes(&model, il).map(|bytes| total + bytes as u64)
+        })?;
+        let (_, _, _, bytes, transfers) = gpu.stream_stats().context("expected 9B streaming")?;
+        assert_eq!(bytes, 7 * pass_bytes);
+        assert_eq!(transfers, 7 * (model.cfg.n_layer - resident) as u64);
+
+        gpu.restore_state()?;
+        compare("9B restored first decode", &gpu.step(decode[0])?, &logits[1], 1e-6, 1e-5)?;
+        gpu.reset()?;
+        gpu.prefill(&prompt[..17])?;
+        compare("9B split prefill", &gpu.prefill(&prompt[17..])?, &logits[0], 1e-4, 0.002)?;
+        compare("9B decode after split", &gpu.step(decode[0])?, &logits[1], 1e-4, 0.002)?;
+
+        let mut file = std::io::BufWriter::new(std::fs::File::create_new(output)?);
+        for row in logits {
+            ensure!(row.len() == model.cfg.n_vocab && row.iter().all(|x| x.is_finite()), "invalid 9B logits");
+            for value in row { file.write_all(&value.to_le_bytes())?; }
+        }
+        file.flush()?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs07_classifies_unrecoverable_cuda_errors() {
+        use cudarc::driver::{result::DriverError, sys::CUresult::*};
+        let fatal = anyhow::Error::new(DriverError(CUDA_ERROR_ILLEGAL_ADDRESS)).context("read logits");
+        let recoverable = anyhow::Error::new(DriverError(CUDA_ERROR_INVALID_VALUE)).context("submit kernel");
+        assert!(super::cuda_context_lost(&fatal));
+        assert!(!super::cuda_context_lost(&recoverable));
+        assert!(!super::cuda_context_lost(&anyhow::anyhow!("injected operation failure")));
+    }
+
+    #[test]
+    #[ignore = "requires the exact RS05-A GGUF and the Lenovo SM 6.1 CUDA environment"]
+    fn rs07_partial_forward_requires_reset() -> anyhow::Result<()> {
+        use super::super::{StreamFault, StreamHealth};
+
+        let path = std::env::var("RS05_B_GGUF").context("set RS05_B_GGUF to the verified RS05-A model")?;
+        let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
+        let model = Model::load(&gguf)?;
+        let mut gpu = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(0), None)?;
+        ensure!(matches!(gpu.layers[0].mixer, Mixer::Delta { .. }), "fixture needs a DeltaNet first layer");
+        let prompt: Vec<u32> = (33..=67).collect(); // One full chunk and a short tail at a nonzero position.
+        let next = 100;
+
+        let current_state = |gpu: &GpuModel<'_>| -> anyhow::Result<Vec<u8>> {
+            let Mixer::Delta { s, .. } = &gpu.layers[0].mixer else { unreachable!() };
+            gpu.gpu.get(&s[0], 0, s[0].len())
+        };
+        let first = gpu.prefill(&prompt)?;
+        let expected = gpu.step(next)?;
+        let expected_state = current_state(&gpu)?;
+        let expected_greedy = gpu.step_greedy(101)?;
+
+        #[derive(Clone, Copy)]
+        enum Operation { Decode, Greedy, Prefill, CachedPrefill }
+        use Operation::*;
+        for (fault, op) in [
+            (StreamFault::AfterUpload(1), Decode),
+            (StreamFault::AfterRecurrent(0), Decode),
+            (StreamFault::BetweenLayers(0), Decode),
+            (StreamFault::ReadLogits, Decode),
+            (StreamFault::FinalSync, Greedy),
+            (StreamFault::FinalSync, Prefill),
+            (StreamFault::AfterRecurrent(0), CachedPrefill),
+        ] {
+            gpu.reset()?;
+            gpu.stash(&[])?;
+            compare("fault fixture prefix", &gpu.prefill(&prompt)?, &first, 1e-6, 1e-5)?;
+            gpu.save_state()?;
+            gpu.saved_ids = prompt.clone();
+            let parked = gpu.snapshot_saved(usize::MAX)?.context("fixture must create a parked state")?;
+            gpu.parked.push(parked);
+            let before = current_state(&gpu)?;
+            gpu.stream.as_ref().unwrap().fault.set(Some(fault));
+            let error = match op {
+                Decode => gpu.step(next).unwrap_err(),
+                Greedy => gpu.step_greedy(next).unwrap_err(),
+                Prefill => gpu.prefill(&[next]).unwrap_err(),
+                CachedPrefill => gpu.prefill_cached(&[prompt.as_slice(), &[next]].concat(), 0, prompt.len()).unwrap_err(),
+            };
+            assert!(format!("{error:#}").contains(&format!("injected Pascal stream failure: {fault:?}")));
+            gpu.gpu.sync()?;
+            let partial = current_state(&gpu)?;
+            if matches!(fault, StreamFault::AfterUpload(1) | StreamFault::AfterRecurrent(0) | StreamFault::BetweenLayers(0)) {
+                assert_ne!(partial, before, "{fault:?} must leave a real recurrent write");
+            }
+
+            assert!(gpu.stream.as_ref().unwrap().health == StreamHealth::ResetRequired);
+            assert!(!gpu.stream.as_ref().unwrap().saved_valid);
+            assert!(gpu.saved_ids.is_empty() && gpu.sys.is_none() && gpu.parked.is_empty());
+            let stats = gpu.stream_stats();
+            for e in [
+                gpu.step(next).unwrap_err(),
+                gpu.step_greedy(next).unwrap_err(),
+                gpu.verify(&[next]).unwrap_err(),
+                gpu.prefill(&prompt).unwrap_err(),
+                gpu.prefill_cached(&prompt, 0, 32).unwrap_err(),
+                gpu.save_state().unwrap_err(),
+                gpu.restore_state().unwrap_err(),
+            ] {
+                assert!(e.to_string().contains("reset the sequence"), "{e:#}");
+            }
+            assert_eq!(gpu.stream_stats(), stats, "blocked operations staged weights");
+            assert_eq!(current_state(&gpu)?, partial, "blocked operations reapplied a recurrent transition");
+
+            gpu.reset()?;
+            assert!(gpu.restore_state().is_err(), "reset must invalidate the old checkpoint");
+            compare("prefix replay after reset", &gpu.prefill(&prompt)?, &first, 1e-6, 1e-5)?;
+            gpu.save_state()?;
+            compare("decode after reset", &gpu.step(next)?, &expected, 1e-6, 1e-5)?;
+            assert_eq!(current_state(&gpu)?, expected_state, "a single transition must reproduce the original state");
+            assert_eq!(gpu.step_greedy(101)?, expected_greedy);
+            gpu.restore_state()?;
+            compare("decode after confirmed restore", &gpu.step(next)?, &expected, 1e-6, 1e-5)?;
+        }
+
+        gpu.stream.as_ref().unwrap().fault.set(Some(StreamFault::ResetSync));
+        let error = gpu.reset().unwrap_err();
+        assert!(format!("{error:#}").contains("injected Pascal stream failure: ResetSync"));
+        assert!(gpu.stream.as_ref().unwrap().health == StreamHealth::ReloadRequired);
+        assert!(gpu.reset().unwrap_err().to_string().contains("reload the model"));
+        assert!(gpu.step(next).unwrap_err().to_string().contains("reload the model"));
+        Ok(())
+    }
+
 }

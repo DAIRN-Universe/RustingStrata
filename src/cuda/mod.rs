@@ -147,6 +147,7 @@ pub struct Gpu {
     nb: AtomicUsize,
     fns: HashMap<String, CudaFunction>,
     pascal: bool,
+    pascal_validate_geometry: bool,
     /// The int8 prefill GEMM (`gemmi_*`/`gemmis_*`) is compiled in and loaded: sm_80+ only (see `int8_gemm_arch`).
     i8_gemm: bool,
     /// TU116/TU117 (sm_75 without tensor cores) native `__dp4a` path for `gemmi_*`/`gemmis_*`.
@@ -982,6 +983,19 @@ pub(crate) fn check_pascal_decode_admission(nh: usize, nkv: usize, hd: usize) ->
     Ok(())
 }
 
+/// The expanded validation profile is limited to the geometry covered by the RS06-H 16/4 fixtures.
+pub(crate) fn check_pascal_model_attention(nh: usize, nkv: usize, hd: usize, validate: bool) -> anyhow::Result<()> {
+    if validate && (nh, nkv, hd) == (16, 4, 256) {
+        return check_pascal_attention_geometry(nh, nkv, hd);
+    }
+    check_pascal_decode_admission(nh, nkv, hd)
+}
+
+pub(crate) const PASCAL_PINNED_BYTES: usize = RING;
+// Lazy Q2_0/FMA and RoPE buffers, plus the optional GPU top-k buffers.
+pub(crate) const PASCAL_RUNTIME_BYTES: usize = 2 * SPLITK_SLOT * size_of::<f32>() + 2 * ROPE_CS * size_of::<f32>()
+    + (TOPK_MAX_ROWS * TOPK_MAX_K * (TOPK_PARTS + 1)) * (size_of::<f32>() + size_of::<i32>());
+
 // Single-token decode allocates room for the larger split layout even when the
 // admitted one-head path writes and merges only ATT_SPLITS_1 splits per head.
 pub(crate) fn pascal_decode_partials(nh: usize, nkv: usize, hd: usize) -> anyhow::Result<i32> {
@@ -1025,10 +1039,25 @@ impl Gpu {
         Self::open_device(device, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn new_pascal(device: usize) -> anyhow::Result<Gpu> {
+        Self::new_pascal_profile(device, false, 512)
+    }
+
+    pub(crate) fn new_pascal_profile(device: usize, validate: bool, hadamard_block: usize) -> anyhow::Result<Gpu> {
         anyhow::ensure!(std::env::var("STRATA_EXPERIMENTAL_PASCAL").as_deref() == Ok("1"),
             "SM 6.1 requires STRATA_EXPERIMENTAL_PASCAL=1");
-        Self::open_device(device, true)
+        let mut gpu = Self::open_device(device, true)?;
+        gpu.pascal_validate_geometry = validate;
+        if validate {
+            use sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK;
+            let f = gpu.fns.get("hadamard").context("missing Hadamard function")?;
+            let threads = f.get_attribute(CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?;
+            anyhow::ensure!(threads >= hadamard_block.min(1024) as i32 &&
+                f.shared_size_bytes()? as u32 <= gpu.max_smem,
+                "Hadamard block {hadamard_block} exceeds the Pascal launch limits");
+        }
+        Ok(gpu)
     }
 
     fn open_device(device: usize, pascal: bool) -> anyhow::Result<Gpu> {
@@ -1094,7 +1123,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, pascal, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, pascal, pascal_validate_geometry: false, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1452,7 +1481,7 @@ impl Gpu {
     fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
         let gq_min = if self.pascal {
-            check_pascal_decode_admission(nh, nkv, hd)?;
+            check_pascal_model_attention(nh, nkv, hd, self.pascal_validate_geometry)?;
             anyhow::ensure!(nt == 1 && qg != 0 && scale.is_finite() && ns1 == ATT_SPLITS_1
                 && xq == 0 && sel == 0 && sst == 0 && sink == 0 && win == 0 && kvt == 0,
                 "experimental Pascal CUDA requires single-token gated dense decode");
@@ -1661,6 +1690,7 @@ impl Backend for Gpu {
             nb: AtomicUsize::new(usize::MAX),
             fns: self.fns.clone(),
             pascal: false,
+            pascal_validate_geometry: false,
             i8_gemm: self.i8_gemm,
             dp4a_gemm: self.dp4a_gemm,
             q8,
@@ -2498,7 +2528,7 @@ impl Backend for Gpu {
         let lengths = lengths.context("Pascal prefill requires model buffer extents")?;
         let request = Request { start: pos, queries: t, nh, nkv, hd, scale };
         let options = Options { k_mode: self.kv_k_mode, v_mode: self.kv_v_mode, qm, mw, sink, win };
-        let plan = request.model_plan(lengths, options)?;
+        let plan = request.model_plan_for_validation(lengths, options, self.pascal_validate_geometry)?;
         anyhow::ensure!(self.nb.load(Relaxed) == usize::MAX &&
             self.stream.capture_status()? == sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE,
             "Pascal prefill requires the uncaptured main stream");

@@ -94,10 +94,19 @@ pub(super) mod launch {
     }
 
     impl Request {
+        #[cfg(test)]
         pub(in crate::cuda) fn model_plan(self, lengths: Lengths, options: Options) -> anyhow::Result<Plan> {
+            self.model_plan_for_validation(lengths, options, false)
+        }
+
+        pub(in crate::cuda) fn model_plan_for_validation(self, lengths: Lengths, options: Options, validate: bool) -> anyhow::Result<Plan> {
             use crate::cuda::{PASCAL_MAX_CHUNK, PASCAL_MAX_CONTEXT};
 
-            crate::cuda::check_pascal_prefill_admission(self.nh, self.nkv, self.hd)?;
+            if validate {
+                crate::cuda::check_pascal_model_attention(self.nh, self.nkv, self.hd, true)?;
+            } else {
+                crate::cuda::check_pascal_prefill_admission(self.nh, self.nkv, self.hd)?;
+            }
             ensure!((1..=PASCAL_MAX_CHUNK).contains(&self.queries)
                 && self.start.checked_add(self.queries).is_some_and(|end| end <= PASCAL_MAX_CONTEXT),
                 "Pascal model prefill requires 1..={PASCAL_MAX_CHUNK} queries within {PASCAL_MAX_CONTEXT} rows");
