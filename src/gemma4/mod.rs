@@ -211,7 +211,7 @@ pub fn chat(
     think: bool,
     images: Option<(&[(usize, usize)], &[Vec<Vec<f32>>])>,
 ) -> anyhow::Result<()> {
-    use std::io::{BufRead, Write};
+    use std::io::Write;
     gpu_defaults();
     let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
     let mut m = forward::Gemma4Model::new(g)?;
@@ -220,10 +220,7 @@ pub fn chat(
     let mut msgs: Vec<(String, String)> = system.into_iter().map(|s| ("system".to_string(), s)).collect();
     let mut first_user = true;
     loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if std::io::stdin().lock().read_line(&mut line)? == 0 { break; }
+        let Some(line) = crate::term::read_chat_line()? else { break };
         if line.trim().is_empty() { continue; }
         let mut text = line.trim_end().to_string();
         if first_user {

@@ -1,7 +1,7 @@
 //! `rustingstrata chat` for DeepSeek-V4.1: greedy, CUDA for the matvecs and expert staging, KV kept across turns.
 use super::forward::DsModel;
 use crate::{chat::{Msg, Template}, gguf::{Gguf, Value}, tokenizer::Tokenizer};
-use std::io::{BufRead, Write};
+use std::io::Write;
 
 pub fn gpu_defaults() {
     // GPU on by default. The expert cache is sized from free VRAM unless STRATA_DS_GPU_EXPERTS says otherwise.
@@ -65,12 +65,8 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
     let eos = tok.eos_ids();
     let tpl = Template::Ds;
     let mut first = true;
-    let stdin = std::io::stdin();
     loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 { break; }
+        let Some(line) = crate::term::read_chat_line()? else { break };
         let line = line.trim_end();
         if line.is_empty() { continue; }
         // First turn: the full template. Later turns: the cache already holds everything up to the reply, so append only

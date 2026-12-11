@@ -1,7 +1,7 @@
 //! `rustingstrata generate|chat|serve` for KRAFTON Raon-1 mini (`raon1`).
 use super::{dflash::RaonDFlash, forward::RaonModel};
 use crate::{chat::{Json, Msg}, gguf::Gguf, tokenizer::Tokenizer};
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::Path;
 
 const IM_START: &str = "<|im_start|>";
@@ -262,13 +262,9 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, draft_model
     }
     m.set_effort(None, think);
     let max_ctx = m.cfg.n_ctx;
-    let stdin = std::io::stdin();
     let mut history: Vec<Msg> = system.into_iter().map(|s| Msg::new("system", &s)).collect();
     loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 { break; }
+        let Some(line) = crate::term::read_chat_line()? else { break };
         let line = line.trim_end();
         if line.is_empty() { continue; }
         history.push(Msg::new("user", line));

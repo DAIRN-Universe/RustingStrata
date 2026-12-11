@@ -4,7 +4,7 @@
 use super::forward::{Checkpoint, Inkling2Model};
 use crate::{chat::{Hold, Json, Msg}, gguf::Gguf, ops::Sampler, tokenizer::Tokenizer};
 use anyhow::{Context, bail, ensure};
-use std::io::{BufRead, Write};
+use std::io::Write;
 
 /// Runtime options for Inkling 2 `generate`, `chat`, and `serve`.
 #[derive(Clone, Debug)]
@@ -455,13 +455,9 @@ pub fn chat_image_opts(
     gpu_defaults();
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = opts.build_model(g, &tok)?;
-    let stdin = std::io::stdin();
     let mut ended = true;
     loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 { break; }
+        let Some(line) = crate::term::read_chat_line()? else { break };
         let line = line.trim_end();
         if line.is_empty() { continue; }
         let first_turn = m.toks.is_empty();

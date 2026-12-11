@@ -2883,12 +2883,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(video_cost + n.min(engine.ctx / 4).max(1) < engine.ctx,
                 "the video takes {video_cost} tokens of --ctx {}; raise --ctx", engine.ctx);
             let mut msgs: Vec<Msg> = system.iter().map(|s| Msg::new("system", s)).collect();
-            let stdin = std::io::stdin();
             'turn: loop {
-                print!("{}", rusting_strata::term::prompt());
-                std::io::stdout().flush()?;
-                let mut line = String::new();
-                if stdin.lock().read_line(&mut line)? == 0 { break; }
+                let Some(line) = rusting_strata::term::read_chat_line()? else { break };
                 if line.trim().is_empty() { continue; }
                 let text = if video_pending { video_pending = false; format!("<video>{}", line.trim_end()) } else { line.trim_end().to_string() };
                 msgs.push(Msg::new("user", &text));

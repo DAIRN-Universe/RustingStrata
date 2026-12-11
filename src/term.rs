@@ -1531,6 +1531,30 @@ pub fn prompt() -> String {
     paint(out(), "1;36", "> ")
 }
 
+/// Read a terminal chat turn, retrying after an invalid UTF-8 line.
+pub fn read_chat_line() -> std::io::Result<Option<String>> {
+    use std::io::{stderr, stdin, stdout};
+    read_chat_line_from(&mut stdin().lock(), &mut stdout(), &mut stderr(), &prompt())
+}
+
+fn read_chat_line_from(
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+    diagnostics: &mut impl std::io::Write,
+    prompt: &str,
+) -> std::io::Result<Option<String>> {
+    loop {
+        output.write_all(prompt.as_bytes())?;
+        output.flush()?;
+        let mut bytes = Vec::new();
+        if input.read_until(b'\n', &mut bytes)? == 0 { return Ok(None); }
+        match String::from_utf8(bytes) {
+            Ok(line) => return Ok(Some(line)),
+            Err(_) => writeln!(diagnostics, "Input error: invalid UTF-8. Line skipped.")?,
+        }
+    }
+}
+
 /// `eprintln!` for a status line, styled by [`term::status`](crate::term::status).
 #[macro_export]
 macro_rules! say {
@@ -1551,6 +1575,21 @@ macro_rules! detail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_input_skips_invalid_utf8_and_prompts_again() -> std::io::Result<()> {
+        let bytes = ["Первый вопрос\n".as_bytes(), b"broken \xd0\xd1\x82\n", "Следующий вопрос".as_bytes()].concat();
+        let mut input = std::io::Cursor::new(bytes);
+        let mut output = Vec::new();
+        let mut diagnostics = Vec::new();
+        let mut read = || read_chat_line_from(&mut input, &mut output, &mut diagnostics, "> ");
+        assert_eq!(read()?.as_deref(), Some("Первый вопрос\n"));
+        assert_eq!(read()?.as_deref(), Some("Следующий вопрос"));
+        assert_eq!(read()?, None);
+        assert_eq!(output, b"> > > > ");
+        assert_eq!(diagnostics, b"Input error: invalid UTF-8. Line skipped.\n");
+        Ok(())
+    }
 
     #[test]
     fn status_styles_by_prefix_and_is_plain_when_off() {

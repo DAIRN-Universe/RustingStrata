@@ -383,17 +383,14 @@ fn ctx_limit(m: &forward::GlmModel) -> usize { forward::max_ctx(&m.cfg) }
 
 /// `rustingstrata chat` for GLM: greedy, thinking on, KV kept across turns while the history extends it.
 pub fn chat(g: &Gguf, system: Option<String>, n: usize) -> anyhow::Result<()> {
-    use std::io::{BufRead, Write};
+    use std::io::Write;
     gpu_defaults();
     let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
     let mut m = forward::GlmModel::new(g)?;
     let stop = stop_ids(g, &tok);
     let mut msgs: Vec<(String, String)> = system.into_iter().map(|s| ("system".to_string(), s)).collect();
     loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if std::io::stdin().lock().read_line(&mut line)? == 0 { break; }
+        let Some(line) = crate::term::read_chat_line()? else { break };
         if line.trim().is_empty() { continue; }
         msgs.push(("user".into(), line.trim_end().into()));
         let view: Vec<(&str, &str)> = msgs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();

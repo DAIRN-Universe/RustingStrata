@@ -1,7 +1,7 @@
 //! `rustingstrata generate|chat|serve` for Kolibri 1.1: greedy, CUDA for the matvecs and expert staging, KV kept across turns.
 use super::forward::KolibriModel;
 use crate::{chat::{Json, Msg}, gguf::Gguf, tokenizer::Tokenizer};
-use std::io::{BufRead, Write};
+use std::io::Write;
 
 const END: &str = "<|im_end|>\n";
 const THINK_END: &str = "</think>";
@@ -131,12 +131,8 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
     let mut m = KolibriModel::new(g)?;
     let max_ctx = m.cfg.n_ctx;
     let effort = if think { "high" } else { "none" };
-    let stdin = std::io::stdin();
     loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 { break; }
+        let Some(line) = crate::term::read_chat_line()? else { break };
         let line = line.trim_end();
         if line.is_empty() { continue; }
         // First turn: the full template. Later turns: the cache already holds everything up to the reply, so append only

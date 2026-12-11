@@ -3,7 +3,7 @@
 //! `<｜GCML｜tool_calls>` block, results go in a `function result` turn.
 use super::forward::GigaChat4Model;
 use crate::{chat::{Json, Msg}, gguf::Gguf, tokenizer::Tokenizer};
-use std::io::{BufRead, Write};
+use std::io::Write;
 
 const SEP: &str = "<|role_sep|>\n";
 const END: &str = "<|message_sep|>\n\n";
@@ -287,12 +287,8 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
     let tok = Tokenizer::from_gguf(g)?;
     let mut m = GigaChat4Model::new(g)?;
     let max_ctx = m.cfg.n_ctx;
-    let stdin = std::io::stdin();
     loop {
-        print!("{}", crate::term::prompt());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 { break; }
+        let Some(line) = crate::term::read_chat_line()? else { break };
         let line = line.trim_end();
         if line.is_empty() { continue; }
         // First turn: the full template. Later turns: the cache holds everything up to the reply, so append the end of
