@@ -131,7 +131,6 @@ static DECODED: AtomicUsize = AtomicUsize::new(0);
 static HIDE_DECODE_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
 #[derive(Clone)]
 struct Rows {
-    multi: MultiProgress,
     header: ProgressBar,
     phase: ProgressBar,
     prefill_progress: ProgressBar,
@@ -222,8 +221,21 @@ pub fn decoded(n: usize) {
     }
 }
 
+static TERMINAL_PROGRESS: OnceLock<MultiProgress> = OnceLock::new();
+
+fn terminal_progress() -> &'static MultiProgress {
+    TERMINAL_PROGRESS.get_or_init(|| MultiProgress::with_draw_target(ProgressDrawTarget::stderr_with_hz(10)))
+}
+
+fn spinner_style(message: &str) -> ProgressStyle {
+    let spinner = if err() { "{spinner:.cyan.bold}" } else { "{spinner}" };
+    ProgressStyle::with_template(&format!("{spinner} {message}"))
+        .unwrap()
+        .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ")
+}
+
 fn make_rows(graph: bool) -> Rows {
-    let multi = MultiProgress::with_draw_target(ProgressDrawTarget::stderr_with_hz(10));
+    let multi = terminal_progress();
     let header = multi.add(ProgressBar::no_length());
     let graph = graph.then(|| {
         (0..GRAPH_ROWS)
@@ -237,15 +249,7 @@ fn make_rows(graph: bool) -> Rows {
     let quality = multi.add(ProgressBar::no_length());
     let plain = ProgressStyle::with_template("{wide_msg:!}").unwrap();
 
-    header.set_style(
-        ProgressStyle::with_template(if err() {
-            "{spinner:.cyan.bold} {wide_msg:!}"
-        } else {
-            "{spinner} {wide_msg:!}"
-        })
-        .unwrap()
-        .tick_chars("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ "),
-    );
+    header.set_style(spinner_style("{wide_msg:!}"));
     phase.set_style(plain.clone());
     prefill_progress.set_style(ProgressStyle::with_template("{msg}").unwrap());
     summary.set_style(plain.clone());
@@ -258,7 +262,6 @@ fn make_rows(graph: bool) -> Rows {
     }
 
     Rows {
-        multi,
         header,
         phase,
         prefill_progress,
@@ -271,21 +274,20 @@ fn make_rows(graph: bool) -> Rows {
 
 fn clear_rows(rows: Rows) {
     for bar in [
-        &rows.header,
-        &rows.phase,
-        &rows.prefill_progress,
-        &rows.summary,
-        &rows.details,
-        &rows.quality,
-    ] {
-        bar.finish_and_clear();
+        rows.header,
+        rows.phase,
+        rows.prefill_progress,
+        rows.summary,
+        rows.details,
+        rows.quality,
+    ].into_iter().chain(rows.graph.into_iter().flatten()) {
+        clear_progress(&bar);
     }
-    if let Some(graph) = rows.graph {
-        for row in graph {
-            row.finish_and_clear();
-        }
-    }
-    let _ = rows.multi.clear();
+}
+
+fn clear_progress(bar: &ProgressBar) {
+    bar.finish_and_clear();
+    terminal_progress().remove(bar);
 }
 
 /// Configure the shared terminal renderer. Chat and generate suppress decode updates while text streams to stdout.
@@ -1513,17 +1515,72 @@ pub fn hl(s: &str) -> String {
 /// Print an ordinary timestamped status line while keeping an active inline bar intact.
 pub fn say(s: &str) {
     let line = status(s);
-    let multi = run()
-        .0
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|r| r.rows.as_ref().map(|rows| rows.multi.clone()));
-    if let Some(multi) = multi {
+    if let Some(multi) = TERMINAL_PROGRESS.get() {
         multi.suspend(|| eprintln!("{line}"));
     } else {
         eprintln!("{line}");
     }
+}
+
+enum OperationProgress {
+    Spinner(ProgressBar),
+    Log(Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>),
+}
+
+impl Drop for OperationProgress {
+    fn drop(&mut self) {
+        match self {
+            Self::Spinner(bar) => {
+                bar.disable_steady_tick();
+                clear_progress(bar);
+            }
+            Self::Log(worker) => {
+                if let Some((stop, thread)) = worker.take() {
+                    drop(stop);
+                    let _ = thread.join();
+                }
+            }
+        }
+    }
+}
+
+fn log_progress(
+    interval: Duration,
+    mut report: impl FnMut() + Send + 'static,
+) -> OperationProgress {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (stop, stopped) = channel();
+    let worker = std::thread::Builder::new().name("strata-operation".into()).spawn(move || {
+        while stopped.recv_timeout(interval) == Err(RecvTimeoutError::Timeout) {
+            report();
+        }
+    });
+    OperationProgress::Log(worker.ok().map(|thread| (stop, thread)))
+}
+
+/// Run a synchronous operation with no known completion percentage. The worker
+/// only reports elapsed time, so the operation stays on the calling thread.
+pub fn with_progress<T, E>(label: &str, work: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let started = Instant::now();
+    let progress = if progress_enabled() {
+        let bar = terminal_progress().add(ProgressBar::no_length());
+        bar.set_style(spinner_style("[{elapsed}] {wide_msg:!}"));
+        bar.set_message(label.to_owned());
+        bar.enable_steady_tick(Duration::from_millis(100));
+        OperationProgress::Spinner(bar)
+    } else {
+        say(label);
+        let interval = SETTINGS.get().map_or(Duration::from_secs(2), |settings| {
+            settings.lock().unwrap_or_else(|e| e.into_inner()).1
+        });
+        let label = label.to_owned();
+        log_progress(interval, move || say(&format!("{label} ({:.1}s elapsed)", started.elapsed().as_secs_f64())))
+    };
+    let result = work();
+    drop(progress);
+    let outcome = if result.is_ok() { "finished" } else { "failed" };
+    say(&format!("{label}: {outcome} after {:.1}s", started.elapsed().as_secs_f64()));
+    result
 }
 
 /// The input prompt of the terminal chats.
@@ -1574,6 +1631,24 @@ macro_rules! detail {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn long_operation_reports_and_stops() {
+        let (reported, updates) = std::sync::mpsc::channel();
+        let progress = super::log_progress(std::time::Duration::from_millis(5), move || {
+            let _ = reported.send(());
+        });
+        updates.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        drop(progress);
+        while updates.try_recv().is_ok() {}
+        assert_eq!(updates.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn long_operation_preserves_result() {
+        assert_eq!(super::with_progress("successful operation", || Ok::<_, &str>(42)), Ok(42));
+        assert_eq!(super::with_progress("failed operation", || Err::<(), _>("example error")), Err("example error"));
+    }
+
     use super::*;
 
     #[test]

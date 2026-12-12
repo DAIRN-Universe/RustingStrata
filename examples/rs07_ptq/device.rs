@@ -33,7 +33,9 @@ impl Unpacker {
         let image = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let bytes = nvrtc::cubin(source,"sm_61")?;
+                let bytes = nvrtc::pascal_cubin(source, &format!(
+                    "Compiling PTQ1_0 unpacker for sm_61 with NVRTC {}.{}", version.0, version.1
+                ))?;
                 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
                 let (tmp, mut file) = loop {
                     let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);

@@ -6,6 +6,7 @@ mod device;
 use anyhow::{Result, ensure};
 use cudarc::driver::{CudaContext, sys::CUfunction_attribute as Attr};
 use rusting_strata::quant::{dequant_row,GgmlType};
+use rusting_strata::term;
 use std::{path::PathBuf,time::Instant};
 
 /// Enumerate base-3 tuples before encoding, so the expected bytes do not

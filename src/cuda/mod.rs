@@ -760,8 +760,12 @@ fn ptx(src: &str, arch: &'static str, cc: (i32, i32)) -> anyhow::Result<(Ptx, bo
     // "CUDA init" lets `backend::open` fall back to Vulkan.
     if !nvrtc::present() { return Err(nvrtc::missing()).context("CUDA init"); }
     prune_ptx(&dir, std::time::Duration::from_secs(7 * 86400));
-    crate::say!("compiling CUDA kernels for {arch} with NVRTC {tag} (first run only, ~15 s)");
-    let b = nvrtc::cubin(src, arch)?;
+    let b = if cc == (6, 1) {
+        nvrtc::pascal_cubin(src, &format!("Compiling CUDA kernels for {arch} with NVRTC {tag}"))?
+    } else {
+        crate::say!("compiling CUDA kernels for {arch} with NVRTC {tag} (first run only, ~15 s)");
+        nvrtc::cubin(src, arch)?
+    };
     let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &b));
     if cc == (6, 1) { crate::say!("sm_61 cubin compiled: {} bytes ({})", b.len(), path.display()); }
     Ok((Ptx::from_binary(b), false))
