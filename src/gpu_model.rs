@@ -931,8 +931,8 @@ pub struct GpuModel<'a> {
     /// The drafters an image prompt set aside (`prefill_image_with`); the next text prompt takes them back.
     drafts_off: Option<(Option<MtpHead>, Option<DFlashGpu>, Option<Box<GpuModel<'a>>>)>,
     mhc_ones: Option<Buf>,
-    /// Gyro files (`config::Hadamard`): the signs of a hidden row and of an expert's inner row, as floats.
-    hada: Option<[Buf; 2]>,
+    /// Device sign vectors indexed by the input row width.
+    hada: Option<HashMap<usize, Buf>>,
     graph_tag: u64,
     /// Speculative N-gram / lookup cache drafter (standalone or combined with `mtp`/`dflash` via `hybrid_spec_step`).
     pub ngram: Option<crate::ngram::NgramDrafter>,
@@ -1054,11 +1054,37 @@ fn image_reuse_keys(tokens: &[u32], keep: usize, draft_head: bool) -> &[u32] {
     &tokens[..keep.min(tokens.len().saturating_sub(1))]
 }
 
-fn check_gpu_dense_hadamard_widths(c: &crate::config::ModelConfig) -> anyhow::Result<()> {
-    ensure!(c.n_head.checked_mul(c.head_dim) == Some(c.n_embd)
-        && (c.ssm_d_inner == 0 || c.ssm_d_inner == c.n_embd),
-        "a rotated (prism.hadamard) dense file runs on the GPU only with attention and ssm_out widths of n_embd");
-    Ok(())
+fn check_gpu_dense_hadamard_widths(c: &crate::config::ModelConfig) -> anyhow::Result<Vec<usize>> {
+    let had = c.hadamard.as_ref().filter(|h| h.dense).context("missing dense Hadamard configuration")?;
+    ensure!((2..=4096).contains(&had.block) && had.block.is_power_of_two(),
+        "unsupported GPU Hadamard block size {}", had.block);
+    let mut widths = vec![c.n_embd, c.n_ff];
+    if c.layers.contains(&LayerKind::Attn) {
+        widths.push(c.n_head.checked_mul(c.head_dim).context("Hadamard attention width overflow")?);
+    }
+    if c.layers.contains(&LayerKind::Delta) {
+        let (nk, nv, inner) = (c.ssm_n_group, c.ssm_dt_rank, c.ssm_d_inner);
+        ensure!(nk > 0 && nv > 0 && nv.is_multiple_of(nk) && inner.is_multiple_of(nv),
+            "invalid Dense Hadamard ssm_out head layout");
+        widths.push(inner);
+    }
+    widths.sort_unstable();
+    widths.dedup();
+    for &width in &widths {
+        ensure!(width > 0 && width.is_multiple_of(had.block) && i32::try_from(width).is_ok(),
+            "GPU Hadamard width {width} must be a positive i32 multiple of block {}", had.block);
+        ensure!(had.signs_for_width(width).is_some(), "missing GPU Hadamard signs for width {width}");
+    }
+    Ok(widths)
+}
+
+/// Rotations of h and the two mixer outputs reuse this region. FFN rotates in place.
+fn hadamard_scratch_width(c: &crate::config::ModelConfig) -> usize {
+    if c.hadamard.as_ref().is_some_and(|h| h.dense) {
+        c.n_embd.max(c.n_head * c.head_dim).max(c.ssm_d_inner)
+    } else {
+        c.n_embd
+    }
 }
 
 fn decode_sizes(c: &crate::config::ModelConfig, ke: usize) -> Vec<(&'static str, usize)> {
@@ -1069,7 +1095,7 @@ fn decode_sizes(c: &crate::config::ModelConfig, ke: usize) -> Vec<(&'static str,
     let df_q = c.dflash.as_ref().map_or(0, |d| d.n_head * d.head_dim);
     let ff = (ke * c.n_ff_exp).max(c.n_ff).max(df_ff);
     let att_dim = (c.n_head * c.head_dim).max(df_q);
-    vec![
+    let mut sizes = vec![
         ("h", c.n_embd), ("hq", c.n_embd * 9 / 32), ("mix", c.n_embd), ("qkv", channels), ("z", c.ssm_d_inner), ("beta", nv), ("g", nv),
         ("y", channels), ("o", c.ssm_d_inner), ("qg", c.n_head * 2 * c.head_dim), ("q", c.n_head * c.head_dim),
         ("kraw", kv), ("k", kv), ("v", kv), ("att", c.n_head * c.head_dim), ("rl", c.n_expert), ("wts", ke),
@@ -1077,7 +1103,9 @@ fn decode_sizes(c: &crate::config::ModelConfig, ke: usize) -> Vec<(&'static str,
         ("shy", c.n_embd), ("sg", 1), ("wh", ke), ("attp", c.n_head * ATT_SPLITS * (c.head_dim + 2)),
         ("ffq", ff * 9 / 32), ("shq", c.n_ff_shexp * 9 / 32), ("attq", att_dim * 9 / 32),
         ("oq", c.ssm_d_inner * 9 / 32),
-    ]
+    ];
+    if c.hadamard.is_some() { sizes.push(("hr", hadamard_scratch_width(c))); }
+    sizes
 }
 
 mod pascal;
@@ -1094,8 +1122,7 @@ impl<'a> GpuModel<'a> {
     }
 
     pub fn load_pascal_with_ptq_unpack(m: &'a Model<'a>, device: usize, ctx: usize, chunk: usize, vram_margin: usize, resident_layers: Option<usize>, host_cap: Option<u64>, allow_ptq: bool) -> anyhow::Result<Self> {
-        let validate = resident_layers.is_some_and(|count| count < m.cfg.n_layer)
-            && std::env::var("STRATA_PASCAL_VALIDATE_GEOMETRY").as_deref() == Ok("1");
+        let validate = std::env::var("STRATA_PASCAL_VALIDATE_GEOMETRY").as_deref() == Ok("1");
         pascal::check_model_profile(m, ctx, chunk, validate, allow_ptq)
             .map_err(|err| anyhow::anyhow!("Unsupported Pascal model configuration: {err:#}"))?;
         let resident = resident_layers.unwrap_or(m.cfg.n_layer);
@@ -1337,6 +1364,8 @@ impl<'a> GpuModel<'a> {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
         }
         let c = &m.cfg;
+        let dense_hadamard_widths = c.hadamard.as_ref().filter(|h| h.dense)
+            .map(|_| check_gpu_dense_hadamard_widths(c)).transpose()?;
         // The dense weights come from 64 MiB chunks on HIP (2 MiB rounding; see `arena`). The chunks may drop after
         // the load: every view holds its chunk in the `Buf`'s keepalive.
         let arena = arena::WeightArena::new(&*gpu);
@@ -1772,16 +1801,15 @@ impl<'a> GpuModel<'a> {
                         anyhow::bail!("{name}: a rotated (prism.hadamard) expert matrix of type {} runs only on the CPU", GgmlType::from_u32(info.ty)?.name());
                     }
                 }
-                sizes.push(("hr", c.n_embd));
-                let up = |n: usize| -> anyhow::Result<Buf> { let b = gpu.zeros::<f32>(n)?; gpu.put(r.signs(n), &b, 0)?; Ok(b) };
-                if r.dense {
-                    // A dense file rotates the inputs of its mixer and FFN matrices; the rotation of the attention and
-                    // ssm_out inputs goes through "hr" with the n_embd signs.
-                    check_gpu_dense_hadamard_widths(c)?;
-                    Some([up(c.n_embd)?, up(c.n_ff)?])
-                } else {
-                    Some([up(c.n_embd)?, up(c.n_ff_exp)?])
+                let widths = dense_hadamard_widths.unwrap_or_else(|| vec![c.n_embd, c.n_ff_exp]);
+                let mut signs = HashMap::with_capacity(widths.len());
+                for n in widths {
+                    if signs.contains_key(&n) { continue; }
+                    let b = gpu.zeros::<f32>(n)?;
+                    gpu.put(r.signs(n), &b, 0)?;
+                    signs.insert(n, b);
                 }
+                Some(signs)
             }
             None => None,
         };
@@ -3883,7 +3911,7 @@ impl<'a> GpuModel<'a> {
                 let hq = if out_gemm || dense.is_some() { 0 } else { p("hq") };
                 g.rms_norm_q(x, ne, on.ptr, p("h"), ne, ne, nt, eps, hq, res)?;
                 if let Some((s, r)) = dense {
-                    g.hadamard(p("h"), 0, s[0].addr(), 0, p("hr"), ne, r.block, nt)?;
+                    g.hadamard(p("h"), 0, s[&ne].addr(), 0, p("hr"), ne, r.block, nt)?;
                     g.quant_xq(p("hr"), ne, ne, nt, p("hq"))?;
                 }
             }
@@ -5030,12 +5058,12 @@ impl<'a> GpuModel<'a> {
         let hx = if dense.is_some() { "hr" } else { "h" };
         let rot_h = || -> anyhow::Result<()> {
             let Some((s, r)) = dense else { return Ok(()) };
-            g.hadamard(p("h"), 0, s[0].addr(), 0, p("hr"), ne, r.block, nt)?;
+            g.hadamard(p("h"), 0, s[&ne].addr(), 0, p("hr"), ne, r.block, nt)?;
             g.quant_xq(p("hr"), ne, ne, nt, p("hq"))
         };
         let rot = |src: &'static str, n: usize, perm: u64| -> anyhow::Result<&'static str> {
             let Some((s, r)) = dense else { return Ok(src) };
-            g.hadamard(p(src), 0, s[0].addr(), perm, p("hr"), n, r.block, nt)?;
+            g.hadamard(p(src), 0, s[&n].addr(), perm, p("hr"), n, r.block, nt)?;
             Ok("hr")
         };
         // Inputs from "h" are quantized once ("hq", after each norm) instead of once per GEMV block.
@@ -5326,7 +5354,7 @@ impl<'a> GpuModel<'a> {
                     } else {
                         g.batch(&mut || mv2(gate, up, "ge", "ue"))?;
                         if let Some((s, r)) = dense {
-                            g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), down.cols, r.block, nt)?;
+                            g.hadamard(p("ge"), p("ue"), s[&down.cols].addr(), 0, p("ge"), down.cols, r.block, nt)?;
                             self.mv(down, p("ge"), down.cols, p("ye"), ne, nt)?;
                         } else {
                             let q = sw(down.ty, "ge", "ue", down.cols, nt, "ffq")?;
@@ -5372,7 +5400,7 @@ impl<'a> GpuModel<'a> {
                     let rot = self.hada.as_ref().zip(c.hadamard.as_ref());
                     let hx = if rot.is_some() { p("hr") } else { p("h") };
                     let swd = || match rot {
-                        Some((s, r)) => g.hadamard(p("ge"), p("ue"), s[1].addr(), 0, p("ge"), c.n_ff_exp, r.block, kt).map(|_| 0),
+                        Some((s, r)) => g.hadamard(p("ge"), p("ue"), s[&c.n_ff_exp].addr(), 0, p("ge"), c.n_ff_exp, r.block, kt).map(|_| 0),
                         None => sw(md.ty, "ge", "ue", c.n_ff_exp, kt, "ffq"),
                     };
                     // The host share needs the CPU part (a mailbox) and a backend that is not resuming.
@@ -5410,7 +5438,7 @@ impl<'a> GpuModel<'a> {
                         if !sh_gemm && let Some(s) = shared { mv2(&s.gate, &s.up, "shg", "shu")?; }
                     }
                     // ponytail: a launch of its own; it fits the router's batch if it shows in the decode profile.
-                    if let Some((s, r)) = rot { g.hadamard(p("h"), 0, s[0].addr(), 0, hx, ne, r.block, nt)?; }
+                    if let Some((s, r)) = rot { g.hadamard(p("h"), 0, s[&ne].addr(), 0, hx, ne, r.block, nt)?; }
                     if fast { route()?; }
                     // A backend whose batch runs in order (HIP) does the routed and the shared SwiGLU in one launch.
                     let sw2 = !sh_gemm && rot.is_none() && !g.batch_overlaps() && !md.ty.float_x() && c.n_ff_exp % 32 == 0 && c.n_ff_shexp % 32 == 0

@@ -136,9 +136,15 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     let mut take = |n: usize| { let o = at; at += n * chunk; o };
     let (rl, wts, ge) = (take(c.n_expert), take(k), take((k * c.n_ff_exp).max(c.n_ff)));
     let (ye, shg, shy, sg) = (take(k * ne), take(c.n_ff_shexp), take(ne), take(1));
-    let hr = take(if c.hadamard.is_some() { ne } else { 0 });  // Gyro files: the rotated h
+    let dense_hadamard = c.hadamard.as_ref().is_some_and(|r| r.dense);
+    let hr = take(if c.hadamard.is_some() && !dense_hadamard { ne } else { 0 });
     let mut total = at.max(mix_end);
-    let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += ne * chunk; total - ne * chunk } else { hr };
+    // Dense mixer outputs can be wider than h, and ssm_out permutation requires a separate destination.
+    let hr = if dense_hadamard {
+        let start = total;
+        total += super::hadamard_scratch_width(c) * chunk;
+        start
+    } else { hr };
     let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
     if c.hc_n > 0 {
         at = base;
@@ -171,6 +177,29 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     }
 }
 
+#[cfg(test)]
+pub(super) fn check_dense_hadamard_scratch(m: &Model, chunk: usize, width: usize) -> anyhow::Result<usize> {
+    let p = plan(m, chunk);
+    let c = &m.cfg;
+    let q = c.n_head * c.head_dim;
+    let kv = c.n_head_kv * c.head_dim;
+    let channels = c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state;
+    for (start, row_width, end) in [
+        (p.lay.h, c.n_embd, p.lay.a),
+        (p.lay.a, (2 * q).max(channels), p.lay.b),
+        (p.lay.b, width.max(c.ssm_d_inner), p.lay.c),
+        (p.lay.c, (3 * kv).max(channels), p.lay.d),
+        (p.lay.d, width.max(c.ssm_d_inner), p.lay.e),
+        (p.lay.e, 2 * c.ssm_dt_rank, p.lay.hr),
+        (p.lay.ge, c.n_ff, p.lay.ye),
+        (p.lay.sg, 1, p.lay.hr),
+    ] {
+        anyhow::ensure!(start + row_width * chunk <= end, "prefill region crosses its live neighbor");
+    }
+    anyhow::ensure!(p.lay.hr + width * chunk == p.total, "incorrect Dense Hadamard extent");
+    Ok(Scratch::bytes_for(m, chunk))
+}
+
 impl Scratch {
     pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
         let p = plan(m, chunk);
@@ -200,7 +229,8 @@ impl Scratch {
 
     pub fn bytes_for(m: &Model, chunk: usize) -> usize {
         let p = plan(m, chunk);
-        4 * (p.total + p.feat + p.dflash_feat + p.dflash_mean + p.ints) + 8 * p.tiles + p.staging
+        (4 * p.total).max(1) + 4 * (p.feat + p.dflash_feat + p.dflash_mean)
+            + (4 * p.ints).max(1) + (8 * p.tiles).max(1) + p.staging.max(1)
     }
 
     pub fn extra_bytes(m: &Model, chunk: usize) -> usize { Scratch::bytes_for(m, chunk) - Scratch::slab_bytes(m, chunk) }
@@ -501,7 +531,7 @@ impl GpuModel<'_> {
     /// A dense rotated file (`config::Hadamard::dense`): the head reads H(s·h), in place over `nr` rows at `h`.
     fn dense_head(&self, h: u64, nr: usize) -> anyhow::Result<u64> {
         if let Some((s, r)) = self.hada.as_ref().zip(self.m.cfg.hadamard.as_ref()).filter(|(_, r)| r.dense) {
-            self.gpu.hadamard(h, 0, s[0].addr(), 0, h, self.m.cfg.n_embd, r.block, nr)?;
+            self.gpu.hadamard(h, 0, s[&self.m.cfg.n_embd].addr(), 0, h, self.m.cfg.n_embd, r.block, nr)?;
         }
         Ok(h)
     }
@@ -844,7 +874,7 @@ impl GpuModel<'_> {
         let hm = if dense.is_some() { at(l.hr) } else { h };
         let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
             let Some((s, r)) = dense else { return Ok(src) };
-            g.hadamard(src, 0, s[if n == ne { 0 } else { 1 }].addr(), perm, at(l.hr), n, r.block, t)?;
+            g.hadamard(src, 0, s[&n].addr(), perm, at(l.hr), n, r.block, t)?;
             Ok(at(l.hr))
         };
         let sx = if dense.is_some() { 0 } else { SAME_X };
@@ -1207,7 +1237,7 @@ impl GpuModel<'_> {
                     g.gemm_dense(gate, t, hm, ne, at(l.ge), c.n_ff, bf)?;
                     g.gemm_dense(up, t, hm, ne, at(l.ge), c.n_ff, 1 | SAME_X | bf)?;
                     probe(&mut tr, "gate_up", &pf.slab, at(l.ge), c.n_ff, t)?;
-                    if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[1].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
+                    if let Some((s, r)) = dense { g.hadamard(at(l.ge), 0, s[&c.n_ff].addr(), 0, at(l.ge), c.n_ff, r.block, t)?; }
                     if let Some((mk, _, mhc_f)) = &ly.mhc {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
                         let leave_bit = if mk & 2 != 0 { 0x200 } else { 0 };
@@ -1414,7 +1444,7 @@ impl GpuModel<'_> {
                     // Gyro files: the routed experts read the rotated h and the rotated SwiGLU output (`config::Hadamard`).
                     let rot = self.hada.as_ref().zip(c.hadamard.as_ref());
                     let hx = match rot {
-                        Some((s, r)) => { g.hadamard(h, 0, s[0].addr(), 0, at(l.hr), ne, r.block, t)?; at(l.hr) }
+                        Some((s, r)) => { g.hadamard(h, 0, s[&ne].addr(), 0, at(l.hr), ne, r.block, t)?; at(l.hr) }
                         None => h,
                     };
                     // Groups the layer start staged already (`early`): their copies are not repeated.
@@ -1462,7 +1492,7 @@ impl GpuModel<'_> {
                                 }
                                 for &((s0, n0), lo, hi) in downs {
                                     let ge = at(l.ge) + (4 * lo * c.n_ff_exp) as u64;
-                                    if let Some((s, r)) = rot { g.hadamard(ge, 0, s[1].addr(), 0, ge, c.n_ff_exp, r.block, hi - lo)?; }
+                                    if let Some((s, r)) = rot { g.hadamard(ge, 0, s[&c.n_ff_exp].addr(), 0, ge, c.n_ff_exp, r.block, hi - lo)?; }
                                     g.gemm_grouped(md.ty, md.rows, md.cols, tp(s0), &tiles[2 * s0..2 * (s0 + n0)], at(l.ge) + (4 * lo * c.n_ff_exp) as u64, c.n_ff_exp, hi - lo, 0, at(l.ye) + (4 * lo * ne) as u64, ne, 0)?;
                                 }
                                 if let Some(j) = *cp { if !pre_staged(j) { copy(j)?; } }

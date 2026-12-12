@@ -53,6 +53,50 @@ fn rs07_hadamard_4096() -> Result<()> {
     check_pascal_hadamard(4096, 12288, 2)
 }
 
+#[test]
+#[ignore = "requires SM 6.1"]
+fn rs07_hadamard_distinct_widths() -> Result<()> {
+    let gpu = Gpu::new_pascal_profile(0, true, 512)?;
+    let g: &dyn Backend = &gpu;
+    let rows = 3;
+    let scratch = g.zeros::<f32>(rows * 9216 + 1)?;
+    for (slot, n) in [2560, 4096, 9216].into_iter().enumerate() {
+        let signs: Vec<_> = (0..n).map(|i| if i % (slot + 2) == 0 { -1.0 } else { 1.0 }).collect();
+        let sign = g.zeros::<f32>(n)?;
+        g.put(&signs, &sign, 0)?;
+        let input = xs(rows * n);
+        let x = g.zeros::<f32>(input.len())?;
+        g.put(&input, &x, 0)?;
+        // Regroup 32 V heads of 128 values from 16 tiled K groups before rotation.
+        let mut perm = None;
+        let source_col = |j: usize| {
+            if n == 4096 { (j / 256 + (j / 128 % 2) * 16) * 128 + j % 128 } else { j }
+        };
+        if n == 4096 {
+            let indices: Vec<_> = (0..n).map(|j| source_col(j) as u32).collect();
+            let buf = g.zeros::<u32>(n)?;
+            g.put(&indices, &buf, 0)?;
+            perm = Some(buf);
+        }
+        let expected: Vec<_> = input.chunks_exact(n).flat_map(|row| {
+            let signs = &signs;
+            (0..n).map(move |i| {
+                let base = i / 512 * 512;
+                let sum: f64 = (0..512).map(|j| {
+                    let parity = if (i % 512 & j).count_ones() % 2 == 0 { 1.0 } else { -1.0 };
+                    parity * f64::from(row[source_col(base + j)]) * f64::from(signs[base + j])
+                }).sum();
+                (sum / 512f64.sqrt()) as f32
+            })
+        }).collect();
+        g.put(&vec![f32::NAN; rows * n + 1], &scratch, 0)?;
+        g.hadamard(x.addr(), 0, sign.addr(), perm.as_ref().map_or(0, |b| b.addr()), scratch.addr(), n, 512, rows)?;
+        check_output(&g.get(&scratch, 0, rows * n + 1)?, &expected, 1e-6, 1e-5)?;
+        assert_eq!(g.get::<f32>(&x, 0, input.len())?, input, "Hadamard changed its source");
+    }
+    Ok(())
+}
+
 fn check_pascal_hadamard(block: usize, n: usize, rows: usize) -> Result<()> {
     let gpu = Gpu::new_pascal_profile(0, true, block)?;
     let g: &dyn Backend = &gpu;

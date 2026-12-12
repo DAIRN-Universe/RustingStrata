@@ -105,7 +105,8 @@ host() {
       rs06_h_allows_compatible_dense_geometry_with_different_model_dimensions \
       rs06_h_checks_linear_kv_context_boundaries rs06_b_allows_ctx_512_to_4096_and_checks_vram_budget \
       rs07_a_streaming_rejects_resident_layers_over_n_layer rs07_a_pack_dense_stream_layout_alignment_and_bounds \
-      rs07_classifies_unrecoverable_cuda_errors rs07_ptq_policy_layout_and_budget; do
+      rs07_classifies_unrecoverable_cuda_errors rs07_ptq_policy_layout_and_budget \
+      rs07_dense_hadamard_widths_and_residency; do
     add lib "$model::$name"
   done
   for name in rs05_u2_pascal_gate_rejects_dynamic_chunk rs05_u2_pascal_gate_rejects_video \
@@ -147,6 +148,7 @@ isolated() {
     kernel attention "$prefill::rs07_checks_16_4_model_dispatch"
   fi
   kernel hadamard "$kernels::rs07_hadamard_4096"
+  kernel hadamard "$kernels::rs07_hadamard_distinct_widths"
   kernel state "$kernels::rs07_delta_state_16_32"
   if [[ $group == attention-16-4 ]]; then
     kernel attention-16-4 "$prefill::pascal_attention_16_4"
@@ -168,6 +170,7 @@ safety() {
     kernel attention "$prefill::rs07_checks_16_4_model_dispatch" "$tool" L3
   fi
   kernel hadamard "$kernels::rs07_hadamard_4096" "$tool" L3
+  kernel hadamard "$kernels::rs07_hadamard_distinct_widths" "$tool" L3
   kernel state "$kernels::rs07_delta_state_16_32" "$tool" L3
   # These fixtures have no shared-memory exchange or barriers.
   case $tool in racecheck|synccheck) local selected=NA ;; *) local selected=$tool ;; esac

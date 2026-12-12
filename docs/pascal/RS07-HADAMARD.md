@@ -1,0 +1,64 @@
+# RS07 — Разные ширины Dense Hadamard
+
+Bonsai 4B Q2_0 имеет 32 слоя, hidden 2560, Attention 16/4 при HD256 и выход Attention шириной 4096. DeltaNet имеет 16 групп, 32 value-головы и выход шириной 4096. При блоке 512 нужны три таблицы знаков для 2560, 4096 и 9216 значений. Это контрольная геометрия, а загрузчик выводит ширины каждого файла из его конфигурации.
+
+## Вычислительный контракт
+
+- GPU загружает по одной таблице FP32 на уникальную ширину. Загрузчик проверяет наличие каждой таблицы, положительную ширину, кратность блока и диапазон индексов. Для Pascal дополнительно проверяются размер блока Q2_0, предел shared memory GEMV, формы и типы весов. При опциональной распаковке PTQ1_0 использует тот же вычислительный инвентарь Q2_0.
+- Hidden-проекции и LM head читают строки шириной `n_embd`. Входы `attn_output`, `ssm_out` и `ffn_down` имеют шаги `n_head * head_dim`, `ssm_d_inner` и `n_ff` соответственно. Каждая проекция возвращает строку шириной `n_embd`. GEMV и GEMM получают шаг фактической входной строки. FFN вращает собственный промежуточный результат на месте.
+- Decode выделяет `TMAX * max(n_embd, n_head * head_dim, ssm_d_inner)` элементов для поворотов hidden и выходов mixer. Prefill резервирует тот же максимум на `chunk` строк после регионов mixer и FFN. Регион `d` хранит неповёрнутый выход mixer, регион `hr` хранит результат. Перестановка DeltaNet читает отдельный исходный буфер и выполняется до умножения на знаки. Альфа и бета по-прежнему читают исходную нормализованную активацию.
+- Бюджет Pascal использует те же размеры scratch, сумму уникальных таблиц знаков и фактическую длину перестановки. Резидентный и потоковый профили имеют одинаковый scratch, а различия в весах и staging учитываются отдельно. Обычный допуск Pascal сохранён. Расширенная геометрия и сегменты HD256 64/128 требуют явного `STRATA_PASCAL_VALIDATE_GEOMETRY=1` и проходят контроль инвентаря и VRAM при обоих режимах резидентности.
+- CUDA-ядра, исходник NVRTC и входы ключей cubin основного модуля и Astra сохранены. При одинаковых параметрах, архитектуре и NVRTC можно использовать существующие cubin.
+
+## Проверка на Acer
+
+База `af7b4d99e8bacaba004ea1e07582796a30cf29ad`. Учтены критерии Issue #2 и RS06 Geometry. Локальный upstream `93ee4e24b940a0b0c7434ede49fbe6da7dbfa251` сохраняет прежнее ограничение ширин. Изменения опираются на существующие ядра RS07 и закреплённый эталон из §6. Исправление команды `info` ведётся отдельным diff. [Issue #2](https://github.com/DAIRN-Universe/RustingStrata/issues/2) · [RS06 Geometry](RS06-GEOMETRY.md) · [RS07 §6](RS07.md#6-независимый-llamacpp-и-ручной-запуск)
+
+На Acer прошли `cargo check --locked --tests -j 2` (4,55 с) и 8 точных L1-тестов через `cargo test --locked -j 2 --lib <имя> -- --exact`. Rust и Cargo 1.100.1, `-C target-cpu=x86-64-v3`, `nice -n 15` и существующий Cargo-кэш. Сборка для первого теста заняла 1 мин 08 с; суммарное время внутри восьми тестов составило около 0,48 с. Журналы в `/tmp/rs07-hadamard-l1.QbPDiOvs`.
+
+- `rs07_dense_hadamard_widths_and_residency` проверил таблицы знаков для двух, трёх и четырёх ширин, отсутствие перекрытий scratch при chunk 4 и 32, бюджет обоих режимов и отказ при отсутствии таблицы, некратной ширине и выключенном допуске PTQ или расширенной геометрии. Синтетические профили 2B и 9B сохраняют блоки 512 и 4096 соответственно. Ошибка метаданных в первоначальной фикстуре исправлена перед повторным прогоном.
+- `rs06_h_allows_compatible_dense_geometry_with_different_model_dimensions`, `rs06_h_checks_model_capabilities_before_cuda` и `rs06_h_checks_pascal_attention_policy_and_decode_resources` подтвердили проверки допуска, ограничений модели и ресурсов Attention.
+- `rs07_a_pack_dense_stream_layout_alignment_and_bounds` и `rs07_ptq_policy_layout_and_budget` подтвердили расчёт и выравнивание потоковых и PTQ-буферов. `hadamard_ssm_out_regroups_the_value_heads` и `hadamard_rotation_is_the_matrix_product` подтвердили CPU-контракты перестановки и поворота.
+
+Списки выбранных групп сверены через `tools/pascal-test.sh --list`. Прежние аппаратные результаты 2B и 9B служат контрольными данными Lenovo. Общие изменения в повороте и scratch требуют повторить эти прогоны на кандидате.
+
+**GO к независимому ревью и проверке на Lenovo.** GO ограничен результатами L1. Аппаратное выполнение, фактический расход VRAM и численное сравнение ожидают приёмки.
+
+## Приёмка на Lenovo
+
+Зафиксировать SHA кандидата, бинарника тестов, GGUF, NVRTC и использованных cubin. Записать драйвер, GPU, доступную VRAM, версии инструментов и длительности. Использовать GTX 1050 Mobile SM 6.1, NVRTC 12.9.86 и согласованную среду RS07 с FP16 KV. Тесты запускаются вручную после ревью. Команды предполагают уже подготовленный пользователем тестовый бинарник `TEST_BIN` и новый каталог `results`.
+
+1. Выполнить L2 для Hadamard и контроль HD256. Новый `rs07_hadamard_distinct_widths` сравнивает три ширины с независимым матричным эталоном FP64, проверяет канарейку и неизменность входа. Ширина 4096 также проверяет перестановку value-голов перед поворотом. L3 для этого теста включает memcheck, initcheck, racecheck и synccheck. Пороги L2 остаются `rel L2 ≤ 1e-6`, `max abs ≤ 1e-5`.
+2. Запустить `rs07_bonsai_4b_hadamard_logits` на проверенном Bonsai 4B Q2_0. Тест сохраняет полные логиты после 65 prefill-токенов и четырёх принудительных decode-токенов, сравнивает с CPU и проверяет альтернативные границы prefill. Проверить потоковый и полностью резидентный профили для сегментов 256, 128 и 64. Если бюджет VRAM отклоняет полностью резидентный 4B, сохранить расчёт и отказ, а резидентную совместимость проверить на синтетическом тесте PTQ. Успех этого теста не подтверждает резидентность реальной модели.
+3. Сравнить каждую из пяти строк 4B с независимым CPU-эталоном llama.cpp из §6 RS07 на той же копии GGUF, использовав тот же список token IDs и FP16 KV. В C++-эталоне сверить число токенов с точным 4B GGUF и скорректировать предохранитель на vocab, если он отличается от 9B. Сохранить относительную L2, максимальное абсолютное отклонение и argmax каждой строки. Пороги RS07 составляют `0,05` и `1,0` с совпадением argmax. Для сегментов 64/128 сравнить с 256 в том же профиле по `rel L2 ≤ 1e-4` и `max abs ≤ 0,002` с совпадением argmax. Сравнить доступные резидентный и потоковый прогоны при одинаковом сегменте.
+4. Выполнить L4 на Bonsai 2B и сравнить полные логиты с контрольным файлом RS05. Повторить потоковый профиль 2B и точные тесты `rs07_bonsai_9b_logits` и `rs07_bonsai_9b_segmented_logits` по §5 и §8 RS07. Сохранить контрольные логиты 9B, VRAM и показатели H2D.
+5. Запустить группу `rs07-ptq-integration` с сегментами 256, 128 и 64. Синтетический профиль с разными ширинами проверяет резидентную и потоковую распаковку проекций Attention и DeltaNet, совпадение с эквивалентным Q2_0 при `rel L2 ≤ 1e-6` и `max abs ≤ 1e-5` и восстановление после сбоя распаковки. Для L3 повторить группу с теми же сегментами и сохранить результаты каждого санитайзера.
+
+```bash
+set -euo pipefail
+: "${TEST_BIN:?}" "${RS07_4B_GGUF:?}" "${STRATA_NVRTC:?}" "${results:?}"
+export RS07_4B_GGUF STRATA_NVRTC
+export STRATA_EXPERIMENTAL_PASCAL=1 STRATA_PASCAL_VALIDATE_GEOMETRY=1
+sha256sum "$TEST_BIN" "$RS07_4B_GGUF" "$STRATA_NVRTC" | tee "$results/sha256"
+nvidia-smi -q >"$results/nvidia-smi.log"
+
+tools/pascal-test.sh L2 --group hadamard --lib-bin "$TEST_BIN" --out "$results/L2-hadamard"
+tools/pascal-test.sh L3 --group hadamard --lib-bin "$TEST_BIN" --out "$results/L3-hadamard"
+for segment in 256 128 64; do
+  export STRATA_PASCAL_ATTN_SEGMENT=$segment
+  tools/pascal-test.sh L2 --group attention-segment --lib-bin "$TEST_BIN" --out "$results/HD256-$segment"
+  tools/pascal-test.sh L2 --group rs07-ptq-integration --lib-bin "$TEST_BIN" --out "$results/PTQ-$segment"
+  for resident in 12 32; do
+    label="4b-r${resident}-s${segment}"
+    if RS07_RESIDENT_LAYERS=$resident RS07_4B_LOGITS="$results/$label.f32" \
+        "$TEST_BIN" --exact gpu_model::pascal::tests::rs07_bonsai_4b_hadamard_logits \
+        --ignored --nocapture --test-threads=1 2>&1 | tee "$results/$label.log"; then
+      printf '%s PASS\n' "$label" | tee -a "$results/status"
+    else
+      printf '%s FAIL (см. журнал)\n' "$label" | tee -a "$results/status"
+    fi
+  done
+done
+```
+
+**Аппаратный статус — NOT RUN.** Численная приёмка и фактический предел резидентности остаются открытыми. Статус Validated требует аппаратных результатов.

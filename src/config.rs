@@ -176,16 +176,23 @@ impl Hadamard {
     /// Where entry j of the regrouped `ssm_out` input comes from (`None`: no reorder). The tiled order has entry
     /// h + hd (k + nk r), the grouped one h + hd (r + rep k).
     pub fn ssm_out_perm(&self, n: usize, nk: usize, nv: usize) -> Option<Vec<u32>> {
-        if !self.gdn_v_grouped || nk == 0 { return None; }
+        let n = self.ssm_out_perm_len(n, nk, nv)?;
         let rep = nv / nk;
-        if rep <= 1 { return None; }
         let hd = n / nv;
         Some((0..n).map(|j| { let (h, r, k) = (j % hd, j / hd % rep, j / hd / rep); (h + hd * (k + nk * r)) as u32 }).collect())
     }
 
+    pub(crate) fn ssm_out_perm_len(&self, n: usize, nk: usize, nv: usize) -> Option<usize> {
+        (self.gdn_v_grouped && nk > 0 && nv / nk > 1).then_some(n)
+    }
+
     /// The signs for an input of `n` values.
     pub fn signs(&self, n: usize) -> &[f32] {
-        self.signs.iter().find(|s| s.len() == n).unwrap_or_else(|| panic!("no prism.hadamard signs for width {n}"))
+        self.signs_for_width(n).unwrap_or_else(|| panic!("no prism.hadamard signs for width {n}"))
+    }
+
+    pub(crate) fn signs_for_width(&self, n: usize) -> Option<&[f32]> {
+        self.signs.iter().find(|s| s.len() == n).map(Vec::as_slice)
     }
 
     /// `x` becomes `H (s x)`, block by block.

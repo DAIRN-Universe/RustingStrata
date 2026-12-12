@@ -75,11 +75,10 @@ fn check_dense_model(m: &Model<'_>, validate: bool) -> anyhow::Result<()> {
                 (validate && version == Some(1) && (2..=4096).contains(&h.block) && separate_head)))
         && g.meta.get("prism.hadamard.sign_mode").and_then(|v| v.as_str()) == Some("explicit"),
         "unvalidated Pascal dense Hadamard layout or output head");
-    super::check_gpu_dense_hadamard_widths(c)?;
-    for width in [c.n_embd, c.n_ff] {
+    for width in super::check_gpu_dense_hadamard_widths(c)? {
         // These widths feed both Hadamard and the Q2_0 GEMV/GEMM paths.
-        ensure!(width > 0 && width.is_multiple_of(512),
-            "Pascal dense projection width {width} must be a nonzero multiple of 512");
+        ensure!(width > 0 && width.is_multiple_of(GgmlType::Q2_0.block_elems()),
+            "Pascal dense projection width {width} must be aligned to Q2_0 blocks");
         check_pascal_q2_width(width)?;
     }
     ensure!(c.n_vocab > 0 && c.n_vocab <= i32::MAX as usize / PASCAL_MAX_CHUNK,
@@ -177,10 +176,15 @@ pub(super) fn budget(m: &Model<'_>, ctx: usize, chunk: usize, resident: usize, m
     }
     let ke = c.n_expert_used.max(1);
     let tmax = crate::cpu_worker::TMAX;
-    let scratch_elements: usize = super::decode_sizes(c, ke).into_iter().map(|(_, width)| (width * tmax).max(1)).sum();
-    let scratch = 4 * (scratch_elements + tmax * (2 * c.n_embd + c.n_vocab + 2 * ke + 5)
-        + c.n_embd + c.n_ff + c.ssm_d_inner + 8)
-        + super::prefill::Scratch::bytes_for(m, chunk);
+    let decode_bytes: usize = super::decode_sizes(c, ke).into_iter()
+        .map(|(_, width)| (size_of::<f32>() * width * tmax).max(1)).sum();
+    let sign_elements: usize = super::check_gpu_dense_hadamard_widths(c)?.into_iter().sum();
+    let perm_elements = c.hadamard.as_ref().unwrap()
+        .ssm_out_perm_len(c.ssm_d_inner, c.ssm_n_group, c.ssm_dt_rank).unwrap_or(0);
+    // decode_sizes includes hr. The remaining buffers are x, logits, IDs, slots,
+    // amax, step, rope and the eight-word mRoPE descriptor.
+    let scratch = decode_bytes + 4 * (tmax * (c.n_embd + c.n_vocab + 2 * ke + 5)
+        + sign_elements + perm_elements + 8) + super::prefill::Scratch::bytes_for(m, chunk);
     let embedding_row = if embedding_src.ty == GgmlType::PTQ1_0 {
         c.n_embd.checked_mul(size_of::<f32>()).context("Pascal embedding scratch overflow")?
     } else { 0 };
@@ -493,6 +497,8 @@ mod tests {
         extra_note: Option<&'a str>,
         layers: u32,
         attention_only: bool,
+        ssm_value_heads: u32,
+        hadamard_block: u32,
         embed: u32,
         ff: u32,
         vocab: u32,
@@ -514,6 +520,8 @@ mod tests {
                 extra_note: None,
                 layers: 24,
                 attention_only: false,
+                ssm_value_heads: 16,
+                hadamard_block: 512,
                 embed: 2048,
                 ff: 6144,
                 vocab: 248320,
@@ -587,6 +595,9 @@ mod tests {
         let (embed, ff, hd) = (u64::from(opts.embed), u64::from(opts.ff), u64::from(opts.head_dim));
         let (heads, kv_heads) = if opts.separate_head { (16, 4) } else { (8, 2) };
         let (q, kv) = (u64::from(heads) * hd, u64::from(kv_heads) * hd);
+        let nv = u64::from(opts.ssm_value_heads);
+        let inner = nv * 128;
+        let channels = inner + 2 * 16 * 128;
         push_t("token_embd.weight".into(), &[embed, u64::from(opts.vocab)], 42);
         push_t("output_norm.weight".into(), &[embed], 0);
         let mut rotated = Vec::new();
@@ -621,30 +632,31 @@ mod tests {
                 }
             } else {
                 for (name, dims) in [
-                    ("attn_qkv.weight", [embed, 6144]), ("attn_gate.weight", [embed, 2048]),
-                    ("ssm_out.weight", [2048, embed]),
+                    ("attn_qkv.weight", [embed, channels]), ("attn_gate.weight", [embed, inner]),
+                    ("ssm_out.weight", [inner, embed]),
                 ] {
                     let full = format!("blk.{il}.{name}");
                     rotated.push(full.clone());
                     push_t(full, &dims, 42);
                 }
                 for name in ["ssm_alpha.weight", "ssm_beta.weight"] {
-                    push_t(format!("blk.{il}.{name}"), &[embed, 16], 0);
+                    push_t(format!("blk.{il}.{name}"), &[embed, nv], 0);
                 }
                 for name in ["ssm_a", "ssm_dt.bias"] {
-                    push_t(format!("blk.{il}.{name}"), &[16], 0);
+                    push_t(format!("blk.{il}.{name}"), &[nv], 0);
                 }
                 push_t(format!("blk.{il}.ssm_norm.weight"), &[128], 0);
-                push_t(format!("blk.{il}.ssm_conv1d.weight"), &[4, 6144], 0);
+                push_t(format!("blk.{il}.ssm_conv1d.weight"), &[4, channels], 0);
             }
         }
 
         let arch = opts.arch;
         let rot_refs: Vec<&str> = rotated.iter().map(String::as_str).collect();
-        let mut widths = vec![opts.embed, opts.ff, q as u32, 2048];
+        let mut widths = vec![opts.embed, opts.ff, q as u32, inner as u32];
         widths.sort_unstable();
         widths.dedup();
-        let sign_vals = vec![1i32; widths.iter().map(|&w| w as usize).sum()];
+        let sign_vals: Vec<i32> = widths.iter().enumerate().flat_map(|(slot, &width)|
+            (0..width as usize).map(move |i| if i % (slot + 2) == 0 { -1 } else { 1 })).collect();
         let mut kvs = Vec::new();
         let mut nkv = 0u64;
         macro_rules! add_kv {
@@ -672,16 +684,19 @@ mod tests {
             add_kv!(kv_u32, &format!("{arch}.full_attention_interval"), 1);
         } else {
             add_kv!(kv_u32, &format!("{arch}.ssm.group_count"), 16);
-            add_kv!(kv_u32, &format!("{arch}.ssm.time_step_rank"), 16);
+            add_kv!(kv_u32, &format!("{arch}.ssm.time_step_rank"), opts.ssm_value_heads);
             add_kv!(kv_u32, &format!("{arch}.ssm.state_size"), 128);
-            add_kv!(kv_u32, &format!("{arch}.ssm.inner_size"), 2048);
+            add_kv!(kv_u32, &format!("{arch}.ssm.inner_size"), inner as u32);
             add_kv!(kv_u32, &format!("{arch}.ssm.conv_kernel"), 4);
         }
         add_kv!(kv_u32, "prism.hadamard.version", if opts.separate_head { 1 } else { 2 });
         add_kv!(kv_bool, "prism.hadamard.tied_output", !opts.separate_head);
         add_kv!(kv_str, "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard");
         add_kv!(kv_str, "prism.hadamard.axis", "input-last-dimension");
-        add_kv!(kv_u32, "prism.hadamard.block_size", 512);
+        add_kv!(kv_u32, "prism.hadamard.block_size", opts.hadamard_block);
+        if opts.ssm_value_heads > 16 {
+            add_kv!(kv_bool, "prism.hadamard.gdn_v_grouped", true);
+        }
         add_kv!(kv_arr_str, "prism.hadamard.inverse_weight_names", &["token_embd.weight"]);
         add_kv!(kv_arr_str, "prism.hadamard.weight_names", &rot_refs);
         add_kv!(kv_str, "prism.hadamard.sign_mode", "explicit");
@@ -855,11 +870,9 @@ mod tests {
         assert_eq!(super::recurrent_bytes(&model), 6 * (3 * 6144 + 2048 * 128) * 4);
 
         model.cfg.n_embd = 1536;
-        assert!(check_model(&model, 512, 32).unwrap_err().to_string().contains("widths of n_embd"));
+        assert!(check_model(&model, 512, 32).unwrap_err().to_string().contains("missing GPU Hadamard signs"));
         model.cfg.n_embd = 2048;
-        model.cfg.n_ff = 49_152;
-        assert!(check_model(&model, 512, 32).unwrap_err().to_string().contains("shared memory"));
-        model.cfg.n_ff = 4096;
+        assert!(super::check_pascal_q2_width(49_152).unwrap_err().to_string().contains("shared memory"));
         model.cfg.ssm_conv = 5;
         assert!(check_model(&model, 512, 32).unwrap_err().to_string().contains("DeltaNet"));
         drop(model);
@@ -879,6 +892,77 @@ mod tests {
         assert!(err.to_string().contains("attention.head_count must be positive"));
         drop(gguf);
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rs07_dense_hadamard_widths_and_residency() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!("rs07-hadamard-{}.gguf", std::process::id()));
+        for (embed, ff, nv, separate_head, expected, ptq) in [
+            (2048, 6144, 16, false, &[2048, 6144][..], &[][..]),
+            (4096, 12288, 32, true, &[4096, 12288][..], &[][..]),
+            (2560, 9216, 32, true, &[2560, 4096, 9216][..], &["blk.0.ssm_out.weight", "blk.3.attn_output.weight"][..]),
+            (2560, 9216, 16, true, &[2048, 2560, 4096, 9216][..], &[][..]),
+        ] {
+            let opts = SyntheticOpts {
+                name: "Synthetic Dense Hadamard", layers: 4, vocab: 128, embed, ff,
+                ssm_value_heads: nv, separate_head, ptq_tensors: ptq,
+                hadamard_block: if embed == 4096 { 4096 } else { 512 }, ..Default::default()
+            };
+            write_synthetic_bonsai_gguf(&path, &opts)?;
+            let gguf = crate::gguf::Gguf::open(&path)?;
+            let mut model = Model::load(&gguf)?;
+            let validate = separate_head;
+            let allow_ptq = !ptq.is_empty();
+            super::check_model_profile(&model, 256, 32, validate, allow_ptq)?;
+            if validate { assert!(check_model(&model, 256, 32).is_err()); }
+            if allow_ptq { assert!(super::check_model_profile(&model, 256, 32, validate, false).is_err()); }
+
+            let c = &model.cfg;
+            let had = c.hadamard.as_ref().unwrap();
+            assert_eq!(super::super::check_gpu_dense_hadamard_widths(c)?, expected);
+            for (slot, &width) in expected.iter().enumerate() {
+                let signs = had.signs_for_width(width).unwrap();
+                assert_eq!(signs.len(), width);
+                assert_eq!(signs[slot + 1], 1.0);
+                assert_eq!(signs[slot + 2], -1.0);
+            }
+            let pm = had.ssm_out_perm(c.ssm_d_inner, c.ssm_n_group, c.ssm_dt_rank);
+            if nv == 32 {
+                let p = pm.as_ref().unwrap();
+                assert_eq!((p.len(), p[128], p[256]), (4096, 2048, 128));
+            } else {
+                assert!(pm.is_none());
+            }
+
+            let width = if separate_head { 4096 } else { 2048 };
+            let mut sizes: std::collections::HashMap<_, _> =
+                super::super::decode_sizes(c, 1).into_iter().collect();
+            assert_eq!(sizes.remove("hr"), Some(width));
+            assert_eq!(sizes["att"], width);
+            assert_eq!(sizes["o"], nv as usize * 128);
+            assert_eq!(sizes["ge"], ff as usize);
+            for chunk in [4, 32] {
+                let prefill = super::super::prefill::check_dense_hadamard_scratch(&model, chunk, width)?;
+                let full = super::budget(&model, 256, chunk, 4, 0, allow_ptq)?;
+                let stream = super::budget(&model, 256, chunk, 0, 0, allow_ptq)?;
+                assert_eq!(full.staging, 0);
+                assert!(stream.staging > 0 && full.resident_weights > stream.resident_weights);
+                assert_eq!(full.compressed_staging > 0, allow_ptq);
+                assert_eq!(stream.compressed_staging, full.compressed_staging);
+                let decode: usize = sizes.values().map(|&n| (4 * 17 * n).max(1)).sum();
+                let fixed = 17 * (embed as usize + 128 + 7) + 8;
+                let signs: usize = expected.iter().sum();
+                let perm = pm.as_ref().map_or(0, Vec::len);
+                assert_eq!(full.scratch, decode + 4 * (17 * width + fixed + signs + perm) + prefill);
+                assert_eq!(stream.scratch, full.scratch);
+            }
+            model.cfg.n_ff += 64;
+            assert!(super::super::check_gpu_dense_hadamard_widths(&model.cfg).unwrap_err().to_string().contains("multiple of block"));
+            model.cfg.n_ff += opts.hadamard_block as usize - 64;
+            assert!(super::super::check_gpu_dense_hadamard_widths(&model.cfg).unwrap_err().to_string().contains("missing GPU Hadamard signs"));
+        }
+        std::fs::remove_file(path)?;
         Ok(())
     }
 
@@ -1065,14 +1149,24 @@ mod tests {
             if !separate && segment != "256" { continue; }
             let q2_path = dir.join("q2.gguf");
             let ptq_path = dir.join("ptq.gguf");
-            write_synthetic_bonsai_gguf(&q2_path, &ptq_fixture(separate, &[]))?;
-            write_synthetic_bonsai_gguf(&ptq_path, &ptq_fixture(separate, MIXED_PTQ))?;
+            let mut opts = ptq_fixture(separate, &[]);
+            let mixed = if separate {
+                opts.embed = 2560;
+                opts.ff = 9216;
+                opts.layers = 4;
+                opts.attention_only = false;
+                opts.ssm_value_heads = 32;
+                &["token_embd.weight", "output.weight", "blk.0.ssm_out.weight", "blk.3.attn_output.weight"][..]
+            } else { MIXED_PTQ };
+            write_synthetic_bonsai_gguf(&q2_path, &opts)?;
+            opts.ptq_tensors = mixed;
+            write_synthetic_bonsai_gguf(&ptq_path, &opts)?;
             let q2 = crate::gguf::Gguf::open(&q2_path)?;
             let ptq = crate::gguf::Gguf::open(&ptq_path)?;
             let q2 = Model::load(&q2)?;
             let ptq = Model::load(&ptq)?;
-            let mut profiles = vec![0, 1];
-            if !separate { profiles.push(2); }
+            let fault_layer = opts.layers as usize - 1;
+            let profiles = [0, 1, opts.layers as usize];
             for resident in profiles {
                 let load = |model, allow_ptq| GpuModel::load_pascal_with_ptq_unpack(
                     model, 0, 64, 16, 128 << 20, Some(resident), None, allow_ptq);
@@ -1087,11 +1181,11 @@ mod tests {
                 for (got, expected) in got.iter().zip(&expected) {
                     compare("mixed PTQ vs equivalent Q2", got, expected, 1e-6, 1e-5)?;
                 }
-                if resident < 2 {
+                if resident < opts.layers as usize {
                     let stream = gpu.stream.as_ref().unwrap();
                     let before = stream.htod_bytes.get();
-                    stream.fault.set(Some(StreamFault::BeforeUnpack(1)));
-                    assert!(format!("{:#}", gpu.step(54).unwrap_err()).contains("unpack blk.1"));
+                    stream.fault.set(Some(StreamFault::BeforeUnpack(fault_layer)));
+                    assert!(format!("{:#}", gpu.step(54).unwrap_err()).contains(&format!("unpack blk.{fault_layer}")));
                     assert!(gpu.stream.as_ref().unwrap().health == StreamHealth::ResetRequired);
                     assert!(gpu.step(54).is_err());
                     assert!(before > 0);
@@ -1230,6 +1324,41 @@ mod tests {
             for value in row { file.write_all(&value.to_le_bytes())?; }
         }
         file.flush()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the verified 4B Q2_0 GGUF and Lenovo SM 6.1"]
+    fn rs07_bonsai_4b_hadamard_logits() -> anyhow::Result<()> {
+        let path = std::env::var("RS07_4B_GGUF").context("set RS07_4B_GGUF")?;
+        let output = std::env::var("RS07_4B_LOGITS").context("set RS07_4B_LOGITS to a new output file")?;
+        let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
+        let model = Model::load(&gguf)?;
+        let resident = std::env::var("RS07_RESIDENT_LAYERS").map_or(Ok(model.cfg.n_layer), |n| n.parse::<usize>())?;
+        ensure!(std::env::var("STRATA_PASCAL_VALIDATE_GEOMETRY").as_deref() == Ok("1"),
+            "4B hardware test requires the experimental geometry opt-in");
+        ensure!(super::super::check_gpu_dense_hadamard_widths(&model.cfg)? == [2560, 4096, 9216],
+            "wrong model for the 4B regression fixture");
+        let mut gpu = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(resident), None)?;
+        assert_eq!(gpu.stream_stats().is_some(), resident < model.cfg.n_layer);
+        let prompt = rs07_prompt_ids();
+        let mut logits = vec![gpu.prefill(&prompt)?];
+        for token in RS07_DECODE_IDS { logits.push(gpu.step(token)?); }
+        rs07_write_logits(&output, &logits, model.cfg.n_vocab)?;
+        let (free, total) = gpu.gpu.mem_info()?;
+        eprintln!("after 65+4 tokens: used {} B, free {free} B, H2D {:?}", total - free, gpu.stream_stats());
+        ensure!(free >= 256 << 20, "consumed the VRAM margin");
+
+        gpu.reset()?;
+        gpu.prefill(&prompt[..17])?;
+        compare("4B split prefill", &gpu.prefill(&prompt[17..])?, &logits[0], 1e-4, 0.002)?;
+        compare("4B decode after split", &gpu.step(RS07_DECODE_IDS[0])?, &logits[1], 0.005, 0.1)?;
+
+        let mut cpu = State::new(&model.cfg);
+        for &id in &prompt[..prompt.len() - 1] { model.step(&mut cpu, id); }
+        for (row, id) in logits.iter().zip(std::iter::once(prompt[prompt.len() - 1]).chain(RS07_DECODE_IDS)) {
+            compare("4B row vs CPU", row, &model.step(&mut cpu, id), 0.05, 1.0)?;
+        }
         Ok(())
     }
 
