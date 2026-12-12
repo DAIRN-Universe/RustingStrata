@@ -5,7 +5,6 @@ export LC_ALL=C
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 export RUSTFLAGS=${RUSTFLAGS:--C target-cpu=x86-64-v3}
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/opt/rust/target/RustingStrata}
 
 usage() {
   cat <<'HELP'
@@ -106,12 +105,13 @@ host() {
       rs06_h_allows_compatible_dense_geometry_with_different_model_dimensions \
       rs06_h_checks_linear_kv_context_boundaries rs06_b_allows_ctx_512_to_4096_and_checks_vram_budget \
       rs07_a_streaming_rejects_resident_layers_over_n_layer rs07_a_pack_dense_stream_layout_alignment_and_bounds \
-      rs07_classifies_unrecoverable_cuda_errors; do
+      rs07_classifies_unrecoverable_cuda_errors rs07_ptq_policy_layout_and_budget; do
     add lib "$model::$name"
   done
   for name in rs05_u2_pascal_gate_rejects_dynamic_chunk rs05_u2_pascal_gate_rejects_video \
       rs06_a_pascal_gate_blocks_unapproved_commands rs06_b_pascal_gate_allows_chat_serve_interface_and_rejects_invalid_modes \
-      rs07_a_pascal_streaming_flag_parses rs07_a_rejects_streaming_flag_without_opt_in; do
+      rs07_a_pascal_streaming_flag_parses rs07_a_rejects_streaming_flag_without_opt_in \
+      rs07_ptq_unpack_flag_requires_pascal_cuda; do
     add cli "flag_tests::$name"
   done
 }
@@ -141,7 +141,11 @@ isolated() {
   kernel attention "$prefill::rs06_h_checks_prefill_then_decode"
   kernel prefill "$prefill::pascal_prefill_additional_kv_heads"
   kernel prefill "$prefill::pascal_attention_16_4"
-  kernel attention "$prefill::rs07_checks_16_4_model_dispatch"
+  if [[ $group == attention-segment ]]; then
+    kernel attention-segment "$prefill::rs07_checks_16_4_model_dispatch"
+  else
+    kernel attention "$prefill::rs07_checks_16_4_model_dispatch"
+  fi
   kernel hadamard "$kernels::rs07_hadamard_4096"
   kernel state "$kernels::rs07_delta_state_16_32"
   if [[ $group == attention-16-4 ]]; then
@@ -158,7 +162,11 @@ safety() {
   kernel gemm "$cuda::rs03_d_executes_pascal_fma_gemm" "$tool" L3
   kernel hadamard "$kernels::pascal_hadamard" "$tool" L3
   kernel state "$kernels::pascal_delta_state" "$tool" L3
-  kernel attention "$prefill::rs07_checks_16_4_model_dispatch" "$tool" L3
+  if [[ $group == attention-segment ]]; then
+    kernel attention-segment "$prefill::rs07_checks_16_4_model_dispatch" "$tool" L3
+  else
+    kernel attention "$prefill::rs07_checks_16_4_model_dispatch" "$tool" L3
+  fi
   kernel hadamard "$kernels::rs07_hadamard_4096" "$tool" L3
   kernel state "$kernels::rs07_delta_state_16_32" "$tool" L3
   # These fixtures have no shared-memory exchange or barriers.
@@ -168,6 +176,33 @@ safety() {
   kernel conv "$kernels::pascal_conv_fifo" "$selected" L3
 }
 for stage in $stages; do
+  if [[ $group == rs07-ptq-integration ]]; then
+    case $stage in
+      L2) add gpu "$model::rs07_ptq_mixed_inference" - "$group" ;;
+      L3)
+        for tool in memcheck initcheck racecheck synccheck; do
+          [[ $sanitizer == all || $sanitizer == "$tool" ]] || continue
+          add gpu "$model::rs07_ptq_mixed_inference" "$tool" "$group"
+        done ;;
+      *) die "rs07-ptq-integration supports L2 and L3" ;;
+    esac
+    continue
+  fi
+  if [[ $group == rs07-ptq ]]; then
+    case $stage in
+      L1) add lib exhaustive_fixture - rs07-ptq ;;
+      L2) add gpu gpu_exhaustive - rs07-ptq ;;
+      L3)
+        for tool in memcheck initcheck racecheck synccheck; do
+          [[ $sanitizer == all || $sanitizer == "$tool" ]] || continue
+          case $tool in racecheck|synccheck) add gpu gpu_exhaustive NA rs07-ptq ;;
+            *) add gpu gpu_exhaustive "$tool" rs07-ptq ;;
+          esac
+        done ;;
+      *) die "rs07-ptq supports L1 through L3" ;;
+    esac
+    continue
+  fi
   case $stage in
     L1) [[ $group == all || $group == host || $stages != L1 ]] || die "L1 supports only host"; host ;;
     L2) isolated ;;
@@ -175,8 +210,12 @@ for stage in $stages; do
       for tool in racecheck memcheck synccheck initcheck; do
         if [[ $sanitizer == all || $sanitizer == "$tool" ]]; then safety "$tool"; fi
       done ;;
-    L4) [[ $group == all || $group == bonsai || $stages != L4 ]] || die "L4 supports only bonsai"
-        add model "$bonsai" - bonsai ;;
+    L4)
+      case $group in
+        all|bonsai) add model "$bonsai" - bonsai ;;
+        rs07-q2) add model "$model::rs07_a_dense_streaming_profiles" - rs07-q2 ;;
+        *) [[ $stages != L4 ]] || die "L4 supports bonsai and rs07-q2" ;;
+      esac ;;
     L5)
       host
       isolated
@@ -200,9 +239,11 @@ selection() {
 }
 verify_package() {
   local files=(README.txt build.txt build-binaries.sha256 lib-tests plan.tsv revision runner-revision tools/pascal-test.sh)
-  local file
+  local file test_binary=lib-tests
   [[ $stages =~ ^L[234]$ ]] || die "Standalone packages run L2, L3 and L4"
   if [[ -e cli-tests ]]; then files+=(cli-tests); fi
+  if [[ -e review.diff ]]; then files+=(review.diff rustingstrata rs07_ptq ptq-tests); fi
+  if [[ $group == rs07-ptq ]]; then test_binary=ptq-tests; fi
   for file in "${files[@]}" SHA256SUMS; do
     [[ -f $file && ! -L $file ]] || die "Missing or invalid package file: $file"
   done
@@ -210,21 +251,32 @@ verify_package() {
   revision=$(<revision)
   runner_revision=$(<runner-revision)
   [[ $revision =~ ^[0-9a-f]{40}$ && $runner_revision =~ ^[0-9a-f]{40}$ ]] || die "Invalid package revision metadata"
-  grep -Fxq 'RUSTFLAGS=-C target-cpu=x86-64-v3' build.txt &&
+  grep -Fxq 'RUSTFLAGS=-C target-cpu=x86-64-v3' build.txt ||
+    die "Package build provenance does not match the portable flags"
+  if [[ -e review.diff ]]; then
+    grep -Fxq "Built from working tree based on revision $revision" build.txt ||
+      die "Review build provenance does not match its base revision"
+  else
     grep -Fxq "Source exported via git archive from revision $revision" build.txt ||
-    die "Package build provenance does not match its revision or portable flags"
-  grep -Fxq "$(grep -E '  lib-tests$' SHA256SUMS)" build-binaries.sha256 ||
-    die "Package library executable does not match the build checksum"
-  if [[ -e cli-tests ]]; then
-    grep -Fxq "$(grep -E '  cli-tests$' SHA256SUMS)" build-binaries.sha256 ||
-      die "Package CLI executable does not match the build checksum"
+      die "Package build provenance does not match its revision"
   fi
+  local executables=(lib-tests)
+  if [[ -e cli-tests ]]; then executables+=(cli-tests); fi
+  if [[ -e review.diff ]]; then
+    grep -Fxq "Review diff SHA-256 $(sha256sum review.diff | cut -d' ' -f1)" build.txt ||
+      die "Review diff does not match the build provenance"
+    executables+=(rustingstrata rs07_ptq ptq-tests)
+  fi
+  for file in "${executables[@]}"; do
+    grep -Fxq "$(sha256sum -- "$file")" build-binaries.sha256 ||
+      die "Package executable $file does not match the build checksum"
+  done
   if [[ -n $lib_bin ]]; then
-    [[ $(realpath -e -- "$lib_bin") == "$root/lib-tests" ]] || die "--lib-bin must name the verified package executable"
+    [[ $(realpath -e -- "$lib_bin") == "$root/$test_binary" ]] || die "--lib-bin must name the verified package executable"
   fi
   [[ -z $cli_bin ]] || die "--cli-bin is not used by standalone hardware levels"
-  lib_bin=$root/lib-tests
-  [[ -x $lib_bin ]] || die "Package library test binary is not executable"
+  lib_bin=$root/$test_binary
+  [[ -x $lib_bin ]] || die "Package test binary is not executable"
   while IFS= read -r row; do
     grep -Fxq -- "$stages"$'\t'"$row" plan.tsv || die "Selection is outside the verified package plan: $stages $row"
   done < <(selection)
@@ -328,6 +380,7 @@ run() {
   done
   # Only validation-relevant flags, without dumping the rest of the environment.
   for var in STRATA_KV STRATA_KV_K STRATA_KV_V STRATA_KV_Q8 STRATA_LLAMA_NUMERICS STRATA_NVRTC_OPTS STRATA_CUDA_SYNC \
+      STRATA_PASCAL_VALIDATE_GEOMETRY STRATA_PASCAL_ATTN_SEGMENT \
       STRATA_NO_DP4A STRATA_GEMM_TC STRATA_GEMV_BLOCK STRATA_GEMV_BLOCK_DENSE STRATA_RPW STRATA_RPW_DENSE; do
     printf '%s=%q\n' "$var" "${!var-}"
   done
@@ -425,10 +478,13 @@ if [[ " ${targets[*]} " == *" model "* && -z $hw_reason ]]; then
   fi
 fi
 cache_manifest() {
-  local cache=${XDG_CACHE_HOME:-}/rusting_strata
-  if [[ -z $hw_reason && -n ${XDG_CACHE_HOME:-} && -d $cache ]]; then
-    find "$cache" -maxdepth 1 -type f -name '*.cubin' -print0 | sort -z | xargs -0 -r sha256sum --
-  fi
+  [[ -z $hw_reason && -n ${XDG_CACHE_HOME:-} ]] || return 0
+  local cache
+  for cache in "$XDG_CACHE_HOME/rusting_strata" "$XDG_CACHE_HOME/rs07-ptq"; do
+    if [[ -d $cache ]]; then
+      find "$cache" -maxdepth 1 -type f -name '*.cubin' -print0 | sort -z | xargs -0 -r sha256sum --
+    fi
+  done
 }
 cache_manifest > "$out/cubin-before.sha256"
 
@@ -446,7 +502,11 @@ if [[ " ${targets[*]} " == *" lib "* || ( -z $hw_reason && ( " ${targets[*]} " =
   # A non-applicable sanitizer selection has no executable dependency.
   for i in "${!names[@]}"; do
     if [[ ${targets[i]} != cli && ${tools[i]} != NA ]]; then
-      resolve lib_bin lib library --lib
+      if [[ $group == rs07-ptq ]]; then
+        resolve lib_bin example rs07_ptq --example rs07_ptq
+      else
+        resolve lib_bin lib library --lib
+      fi
       break
     fi
   done
@@ -514,7 +574,7 @@ label=selection
 if ((overall)); then
   printf 'Selection did not pass (exit %s). See %s\n' "$overall" "$evidence"
 else
-  if awk -F '\t' '$1 ~ /::/ && $2 == "PASS" { found=1 } END { exit !found }' "$evidence"; then
+  if awk -F '\t' '($1 ~ /::/ || $1 ~ /^rs07-ptq\//) && $2 == "PASS" { found=1 } END { exit !found }' "$evidence"; then
     printf 'Selected checks passed. See %s\n' "$evidence"
   else
     printf 'No applicable checks executed. See %s\n' "$evidence"

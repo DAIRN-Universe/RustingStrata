@@ -364,7 +364,8 @@ fn check_case(
 #[test]
 #[ignore = "requires the experimental SM 6.1 CUDA backend"]
 fn rs05_b_bonsai_attention_dispatch() -> anyhow::Result<()> {
-    check_bonsai_attention_dispatch(&Gpu::new_pascal(0)?, 256, 8, 2)
+    check_bonsai_attention_dispatch(&Gpu::new_pascal(0)?, 256, 8, 2)?;
+    Ok(())
 }
 
 #[test]
@@ -381,9 +382,24 @@ fn rs06_h_checks_bonsai_dispatch_extended_context() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the experimental SM 6.1 CUDA backend"]
 fn rs07_checks_16_4_model_dispatch() -> anyhow::Result<()> {
-    let gpu = Gpu::new_pascal_profile(0, true, 4096)?;
+    let mut gpu = Gpu::new_pascal_profile(0, true, 4096)?;
+    let segment = gpu.pascal_attn_segment;
+    // Keep the original fixture range. Use a 17-query chunk below 256 to
+    // exercise both a full query tile and its one-row tail in the same launch.
     for ctx in [33, 256, 257, 512, 1024, 2048, 4096] {
-        check_bonsai_attention_dispatch(&gpu, ctx, 16, 4)?;
+        gpu.pascal_attn_segment = 256;
+        let baseline = check_bonsai_attention_dispatch(&gpu, ctx, 16, 4)?;
+        gpu.pascal_attn_segment = segment;
+        if segment != 256 {
+            let candidate = check_bonsai_attention_dispatch(&gpu, ctx, 16, 4)?;
+            let stride = 16 * 256;
+            for (row, (got, expected)) in candidate.chunks_exact(stride)
+                .zip(baseline.chunks_exact(stride)).enumerate() {
+                let err = rel_l2(got, expected);
+                ensure!(err <= DECODE_REL_L2_TOLERANCE,
+                    "segment {segment}, context {ctx}, output row {row} vs HD256: relative L2 {err:e}");
+            }
+        }
         check_rs07_fused_rope(&gpu, ctx - 1)?;
     }
     Ok(())
@@ -442,72 +458,109 @@ fn check_rs07_fused_rope(g: &dyn crate::backend::Backend, pos: usize) -> anyhow:
     Ok(())
 }
 
-fn check_bonsai_attention_dispatch(g: &dyn crate::backend::Backend, ctx: usize, nh: usize, nkv: usize) -> anyhow::Result<()> {
+fn check_bonsai_attention_dispatch(g: &dyn crate::backend::Backend, ctx: usize, nh: usize, nkv: usize) -> anyhow::Result<Vec<f32>> {
     use crate::backend::PrefillLengths;
 
-    let (hd, queries) = (256, 3);
+    let hd = 256;
+    let queries = if nh == 16 && ctx == 33 { 17 } else { 3 };
     let (q_stride, kv_stride) = (nh * hd, nkv * hd);
-    let start = ctx - queries;
+    let decode_pos = ctx - 1;
+    let start = decode_pos - queries;
     let scale = 0.0625;
-    let q = xs(queries * q_stride);
+    let q = xs((queries + 1) * q_stride);
     let gate = xs(2 * q.len() + 5).split_off(5);
-    let k = fp16_bits(&xs(ctx * kv_stride + 9)[9..]);
-    let v = fp16_bits(&xs(ctx * kv_stride + 21)[21..]);
+    let k_src = xs(ctx * kv_stride + 9).split_off(9);
+    let v_src = xs(ctx * kv_stride + 21).split_off(21);
+    let k = fp16_bits(&k_src);
+    let v = fp16_bits(&v_src);
     let dq = g.zeros::<f32>(q.len())?;
     let dg = g.zeros::<f32>(gate.len())?;
     let dk = g.zeros::<u16>(k.len())?;
     let dv = g.zeros::<u16>(v.len())?;
     let step = g.zeros::<i32>(2)?;
-    let out = g.zeros::<f32>(q.len() + 1)?;
+    let prefill_len = queries * q_stride;
+    let out = g.zeros::<f32>(prefill_len + 1)?;
     g.put(&q, &dq, 0)?;
     g.put(&gate, &dg, 0)?;
-    g.put(&k, &dk, 0)?;
-    g.put(&v, &dv, 0)?;
+    let prefix_end = decode_pos * kv_stride;
+    g.put(&k[..prefix_end], &dk, 0)?;
+    g.put(&v[..prefix_end], &dv, 0)?;
     g.put(&[start as i32, 0], &step, 0)?;
-    g.put(&vec![f32::NAN; q.len() + 1], &out, 0)?;
+    g.put(&vec![f32::NAN; prefill_len + 1], &out, 0)?;
 
-    let lengths = PrefillLengths { q: q.len(), k: k.len(), v: v.len(), gate: Some(gate.len()), out: q.len(), step: 2 };
+    let lengths = PrefillLengths { q: q.len(), k: k.len(), v: v.len(), gate: Some(gate.len()), out: prefill_len, step: 2 };
     let prefill = |pos, extents| g.attn_prefill_m_at(dq.addr(), dk.addr(), dv.addr(), dg.addr(), out.addr(), step.addr(),
         queries, nh, nkv, hd, scale, 0, 0, 0, 0, pos, Some(extents));
-    ensure!(prefill(start + 1, lengths).is_err(), "prefill accepted a context overrun");
-    ensure!(prefill(start, PrefillLengths { k: lengths.k - 1, ..lengths }).is_err(),
+    ensure!(prefill(start + 2, lengths).is_err(), "prefill accepted a context overrun");
+    ensure!(prefill(start, PrefillLengths { k: prefix_end - 1, ..lengths }).is_err(),
         "prefill accepted a short KV buffer");
     prefill(start, lengths)?;
-    let got = g.get::<f32>(&out, 0, q.len() + 1)?;
-    ensure!(got[q.len()].is_nan() && g.get::<i32>(&step, 0, 2)? == [start as i32, 0],
+    let mut outputs = g.get::<f32>(&out, 0, prefill_len + 1)?;
+    ensure!(outputs.pop().is_some_and(f32::is_nan) && g.get::<i32>(&step, 0, 2)? == [start as i32, 0],
         "prefill modified the canary or step");
-    let mut last = Vec::new();
-    for (t, row) in q.chunks_exact(q_stride).enumerate() {
+    let check_kv = |end: usize| -> anyhow::Result<()> {
+        for (cache, expected) in [(&dk, &k), (&dv, &v)] {
+            let data = g.get::<u16>(cache, 0, expected.len())?;
+            ensure!(data[..end] == expected[..end] && data[end..].iter().all(|&x| x == 0),
+                "attention modified FP16 KV bits");
+        }
+        Ok(())
+    };
+    check_kv(prefix_end)?;
+
+    let reference = |t: usize| {
         let end = (start + t + 1) * kv_stride;
-        last = decode_f64(row, &k[..end], &v[..end], nkv, hd, scale);
-        for (h, head) in last.chunks_exact_mut(hd).enumerate() {
+        let mut row = decode_f64(&q[t * q_stride..(t + 1) * q_stride], &k[..end], &v[..end], nkv, hd, scale);
+        for (h, head) in row.chunks_exact_mut(hd).enumerate() {
             for (i, value) in head.iter_mut().enumerate() {
                 let z = gate[2 * (t * q_stride + h * hd) + hd + i];
                 *value *= 1.0 / (1.0 + (-z).exp());
             }
         }
-        let actual = &got[t * q_stride..(t + 1) * q_stride];
-        let err = rel_l2(actual, &last);
-        ensure!(err <= DECODE_REL_L2_TOLERANCE, "Pascal prefill row {t}: relative L2 {err:e}");
+        row
+    };
+    for (t, actual) in outputs.chunks_exact(q_stride).enumerate() {
+        let err = rel_l2(actual, &reference(t));
+        ensure!(actual.iter().all(|x| x.is_finite()) && err <= DECODE_REL_L2_TOLERANCE,
+            "Pascal prefill row {t}: relative L2 {err:e}");
     }
-    g.put(&[(ctx - 1) as i32, 0], &step, 0)?;
-    g.put(&vec![f32::NAN; q.len() + 1], &out, 0)?;
+
+    g.put(&[decode_pos as i32, 0], &step, 0)?;
+    let (new_k, new_v) = (g.zeros::<f32>(kv_stride)?, g.zeros::<f32>(kv_stride)?);
+    g.put(&k_src[prefix_end..], &new_k, 0)?;
+    g.put(&v_src[prefix_end..], &new_v, 0)?;
+    g.kv_store(new_k.addr(), new_v.addr(), dk.addr(), dv.addr(), kv_stride, 1, step.addr(), hd)?;
+    g.put(&vec![f32::NAN; prefill_len + 1], &out, 0)?;
     let part_len = nh * ATT_SPLITS * (hd + 2);
     let part = g.zeros::<f32>(part_len)?;
     g.put(&vec![f32::NAN; part_len], &part, 0)?;
     // Request GQA and check the unused second half of the partials stays untouched under the Pascal policy.
-    g.attn_decode_q(dq.addr() + (4 * (q.len() - q_stride)) as u64, dk.addr(), dv.addr(),
-        dg.addr() + (8 * (q.len() - q_stride)) as u64, out.addr(), part.addr(), step.addr(),
+    g.attn_decode_q(dq.addr() + (4 * prefill_len) as u64, dk.addr(), dv.addr(),
+        dg.addr() + (8 * prefill_len) as u64, out.addr(), part.addr(), step.addr(),
         nh, nkv, hd, scale, 0, 1, 0, 0, 0, 0, 0)?;
     let got = g.get::<f32>(&out, 0, q_stride + 1)?;
     ensure!(got[q_stride].is_nan(), "decode output canary overwritten");
+    check_kv(k.len())?;
     let partials = g.get::<f32>(&part, 0, part_len)?;
     let one_head_len = nh * ATT_SPLITS_1 * (hd + 2);
-    ensure!(partials[..one_head_len].iter().all(|v| v.is_finite())
-        && partials[one_head_len..].iter().all(|v| v.is_nan()),
+    let per_split = ctx.div_ceil(ATT_SPLITS_1).max(16);
+    for head in partials[..one_head_len].chunks_exact(ATT_SPLITS_1 * (hd + 2)) {
+        for (split, row) in head.chunks_exact(hd + 2).enumerate() {
+            if split * per_split >= ctx {
+                ensure!(row[hd] == f32::NEG_INFINITY && row[..hd].iter().all(|&x| x == 0.0)
+                    && row[hd + 1] == 0.0, "invalid empty split");
+            } else {
+                ensure!(row.iter().all(|x| x.is_finite()), "invalid nonempty split");
+            }
+        }
+    }
+    ensure!(partials[one_head_len..].iter().all(|v| v.is_nan()),
         "decode did not use the fixed one-head split layout");
-    let err = rel_l2(&got[..q_stride], &last);
-    ensure!(err <= DECODE_REL_L2_TOLERANCE, "Pascal decode: relative L2 {err:e}");
+    let actual = &got[..q_stride];
+    let err = rel_l2(actual, &reference(queries));
+    ensure!(actual.iter().all(|x| x.is_finite()) && err <= DECODE_REL_L2_TOLERANCE,
+        "Pascal decode: relative L2 {err:e}");
     eprintln!("gated {nh}/{nkv}/{hd} prefill and decode at end of {ctx}-row KV, decode relative L2 {err:e}");
-    Ok(())
+    outputs.extend_from_slice(actual);
+    Ok(outputs)
 }

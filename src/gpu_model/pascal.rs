@@ -18,10 +18,10 @@ pub(super) fn cuda_context_lost(error: &anyhow::Error) -> bool {
 /// Check the complete model path before opening CUDA or allocating model buffers.
 #[cfg(test)]
 fn check_model(m: &Model<'_>, ctx: usize, chunk: usize) -> anyhow::Result<usize> {
-    check_model_profile(m, ctx, chunk, false)
+    check_model_profile(m, ctx, chunk, false, false)
 }
 
-pub(super) fn check_model_profile(m: &Model<'_>, ctx: usize, chunk: usize, validate: bool) -> anyhow::Result<usize> {
+pub(super) fn check_model_profile(m: &Model<'_>, ctx: usize, chunk: usize, validate: bool, allow_ptq: bool) -> anyhow::Result<usize> {
     ensure!((4..=PASCAL_MAX_CONTEXT).contains(&ctx)
         && (4..=PASCAL_MAX_CHUNK.min(ctx)).contains(&chunk) && chunk.is_multiple_of(4),
         "experimental Pascal CUDA requires context in 4..={PASCAL_MAX_CONTEXT} and a chunk divisible by 4 in 4..=min({PASCAL_MAX_CHUNK}, context)");
@@ -50,10 +50,11 @@ pub(super) fn check_model_profile(m: &Model<'_>, ctx: usize, chunk: usize, valid
             .all(|key| !std::env::var_os(key).is_some_and(|v| v != "0")),
         "experimental Pascal CUDA does not support CPU experts, host/growing/windowed KV or speculative snapshots");
 
-    check_dense_model(m, validate)
+    check_dense_model(m, validate)?;
+    check_dense_inventory(m, allow_ptq)
 }
 
-fn check_dense_model(m: &Model<'_>, validate: bool) -> anyhow::Result<usize> {
+fn check_dense_model(m: &Model<'_>, validate: bool) -> anyhow::Result<()> {
     let c = &m.cfg;
     let g = m.w.g;
     ensure!(c.arch == "qwen35", "experimental Pascal CUDA supports the dense qwen35 execution path");
@@ -84,7 +85,7 @@ fn check_dense_model(m: &Model<'_>, validate: bool) -> anyhow::Result<usize> {
     ensure!(c.n_vocab > 0 && c.n_vocab <= i32::MAX as usize / PASCAL_MAX_CHUNK,
         "Pascal vocabulary exceeds the CUDA logits buffer indexing range");
 
-    check_dense_inventory(m)
+    Ok(())
 }
 
 pub(super) fn check_streaming(m: &Model<'_>, resident: usize) -> anyhow::Result<()> {
@@ -96,6 +97,7 @@ pub(super) struct Budget {
     resident_weights: usize,
     lm_head: usize,
     staging: usize,
+    pub(super) compressed_staging: usize,
     packed_host: usize,
     mapped_host: usize,
     host_scratch: usize,
@@ -119,15 +121,15 @@ impl Budget {
     }
 
     pub(super) fn required(&self) -> anyhow::Result<usize> {
-        [self.resident_weights, self.lm_head, self.staging, self.kv, self.recurrent, self.scratch]
+        [self.resident_weights, self.lm_head, self.staging, self.compressed_staging, self.kv, self.recurrent, self.scratch]
             .into_iter().try_fold(self.runtime_reserve()?, |n, bytes|
                 n.checked_add(bytes).context("Pascal VRAM budget exceeds the byte range"))
     }
 
     pub(super) fn log(&self, free: usize, total: usize) {
         crate::say!(
-            "Pascal budget (bytes): resident layers/norm {}, LM head {}, staging {}, KV {}, recurrent {} + {} saved, model scratch {}, CUDA runtime reserve {}, margin {}; free {} / {} after CUDA init",
-            self.resident_weights, self.lm_head, self.staging, self.kv, self.recurrent, self.recurrent,
+            "Pascal budget (bytes): resident weights/norm {}, LM head {}, compute staging {}, compressed staging {}, KV {}, recurrent {} + {} saved, model scratch {}, CUDA runtime reserve {}, margin {}; free {} / {} after CUDA init",
+            self.resident_weights, self.lm_head, self.staging, self.compressed_staging, self.kv, self.recurrent, self.recurrent,
             self.scratch, crate::cuda::PASCAL_RUNTIME_BYTES, self.margin, free, total);
         crate::say!(
             "Pascal host budget (bytes): packed weights {}, CUDA pinned ring {}, activation I/O {}, system-state reserve 2 x {}, file-backed GGUF {}; excludes allocator and tokenizer overhead",
@@ -135,23 +137,43 @@ impl Budget {
     }
 }
 
-pub(super) fn budget(m: &Model<'_>, ctx: usize, chunk: usize, weights: usize, resident: usize, margin: usize) -> anyhow::Result<Budget> {
+pub(super) fn budget(m: &Model<'_>, ctx: usize, chunk: usize, resident: usize, margin: usize, allow_ptq: bool) -> anyhow::Result<Budget> {
+    use super::{stream_layer_layout, weight_layout};
     let c = &m.cfg;
-    let embedding = m.w.get("token_embd.weight")?.data.len();
+    let (embedding_src, embedding) = weight_layout(m.w.get("token_embd.weight")?, allow_ptq)?;
     let separate_head = m.w.g.tensors.contains_key("output.weight");
-    let lm_head = if separate_head {
-        m.w.get("output.weight")?.data.len()
+    let (head_src, head) = if separate_head {
+        weight_layout(m.w.get("output.weight")?, allow_ptq)?
     } else {
-        embedding
+        (embedding_src, embedding)
     };
-    let (mut omitted, mut staging, mut packed_host) = (embedding + if separate_head { lm_head } else { 0 }, 0, 0usize);
-    for il in resident..c.n_layer {
-        for name in super::stream_layer_tensors(c, il) {
-            omitted += m.w.layer(il, name)?.data.len();
+    let (_, norm) = weight_layout(m.w.get("output_norm.weight")?, allow_ptq)?;
+    let mut resident_weights = norm.bytes;
+    let mut compressed_staging = 0;
+    let mut track_ptq = |source: super::WeightLayout| {
+        if source.ty == GgmlType::PTQ1_0 {
+            compressed_staging = compressed_staging.max(source.bytes);
         }
-        let bytes = super::stream_layer_bytes(m, il)?;
-        packed_host = packed_host.checked_add(bytes).context("Pascal host weight budget overflow")?;
-        staging = staging.max(bytes);
+    };
+    track_ptq(embedding_src);
+    track_ptq(head_src);
+    if separate_head && embedding_src.ty == GgmlType::PTQ1_0 {
+        resident_weights = resident_weights.checked_add(embedding.bytes).context("Pascal embedding budget overflow")?;
+    }
+    let (mut staging, mut packed_host) = (0, 0usize);
+    for il in 0..c.n_layer {
+        let (specs, source_bytes, compute_bytes) = stream_layer_layout(m, il, allow_ptq)?;
+        for spec in specs {
+            track_ptq(spec.source);
+            if il < resident {
+                resident_weights = resident_weights.checked_add(spec.compute.bytes)
+                    .context("Pascal resident weight budget overflow")?;
+            }
+        }
+        if il >= resident {
+            packed_host = packed_host.checked_add(source_bytes).context("Pascal host weight budget overflow")?;
+            staging = staging.max(compute_bytes);
+        }
     }
     let ke = c.n_expert_used.max(1);
     let tmax = crate::cpu_worker::TMAX;
@@ -159,9 +181,12 @@ pub(super) fn budget(m: &Model<'_>, ctx: usize, chunk: usize, weights: usize, re
     let scratch = 4 * (scratch_elements + tmax * (2 * c.n_embd + c.n_vocab + 2 * ke + 5)
         + c.n_embd + c.n_ff + c.ssm_d_inner + 8)
         + super::prefill::Scratch::bytes_for(m, chunk);
+    let embedding_row = if embedding_src.ty == GgmlType::PTQ1_0 {
+        c.n_embd.checked_mul(size_of::<f32>()).context("Pascal embedding scratch overflow")?
+    } else { 0 };
+    let scratch = scratch.checked_add(embedding_row).context("Pascal scratch budget overflow")?;
     Ok(Budget {
-        resident_weights: weights.checked_sub(omitted).context("Pascal resident weight accounting mismatch")?,
-        lm_head, staging, packed_host, mapped_host: m.w.g.mapped_len(),
+        resident_weights, lm_head: head.bytes, staging, compressed_staging, packed_host, mapped_host: m.w.g.mapped_len(),
         host_scratch: 4 * (chunk * c.n_embd + c.n_vocab + c.n_embd + c.n_ff),
         kv: kv_bytes(m, ctx), recurrent: recurrent_bytes(m), scratch, margin,
     })
@@ -228,7 +253,7 @@ pub(super) fn recurrent_bytes(m: &Model<'_>) -> usize {
 }
 
 /// Match each tensor consumed by the dense forward. Unknown tensors can select unvalidated paths.
-fn check_dense_inventory(m: &Model<'_>) -> anyhow::Result<usize> {
+fn check_dense_inventory(m: &Model<'_>, allow_ptq: bool) -> anyhow::Result<usize> {
     let g = m.w.g;
     let c = &m.cfg;
     let (hd, embed, ff) = (c.head_dim as u64, c.n_embd as u64, c.n_ff as u64);
@@ -239,12 +264,16 @@ fn check_dense_inventory(m: &Model<'_>) -> anyhow::Result<usize> {
     let mut bytes = 0usize;
     let mut check = |name: &str, ty: GgmlType, dims: &[u64]| -> anyhow::Result<()> {
         let t = g.tensors.get(name).with_context(|| format!("missing Pascal tensor {name}"))?;
-        ensure!(GgmlType::from_u32(t.ty).ok() == Some(ty) && t.dims == dims && t.file == 0,
+        let source_ty = GgmlType::from_u32(t.ty)?;
+        ensure!(allow_ptq || source_ty != GgmlType::PTQ1_0,
+            "Pascal tensor {name}: PTQ1_0 requires --pascal-ptq-unpack");
+        ensure!((source_ty == ty || (allow_ptq && ty == GgmlType::Q2_0 && source_ty == GgmlType::PTQ1_0))
+            && t.dims == dims && t.file == 0,
             "Pascal tensor {name}: expected {}, dimensions {dims:?}, file 0", ty.name());
-        // With a single file and known types, the GGUF reader has already checked each byte range.
-        let size = ty.row_bytes(dims[0]).checked_mul(dims.get(1).copied().unwrap_or(1) as usize)
-            .context("Pascal tensor byte count overflow")?;
-        bytes = bytes.checked_add(size).context("Pascal weight byte count overflow")?;
+        let (source, compute) = super::weight_layout(m.w.get(name)?, allow_ptq)
+            .with_context(|| format!("Pascal tensor {name}"))?;
+        ensure!(compute.ty == ty, "Pascal tensor {name}: invalid compute type {}", compute.ty.name());
+        bytes = bytes.checked_add(source.bytes).context("Pascal weight byte count overflow")?;
         consumed += 1;
         Ok(())
     };
@@ -472,6 +501,9 @@ mod tests {
         skip_tensor: Option<&'a str>,
         bad_shape_tensor: Option<&'a str>,
         bad_type_tensor: Option<&'a str>,
+        ptq_tensors: &'a [&'a str],
+        separate_head: bool,
+        populate: bool,
     }
 
     impl<'a> Default for SyntheticOpts<'a> {
@@ -490,6 +522,9 @@ mod tests {
                 skip_tensor: None,
                 bad_shape_tensor: None,
                 bad_type_tensor: None,
+                ptq_tensors: &[],
+                separate_head: false,
+                populate: false,
             }
         }
     }
@@ -546,13 +581,19 @@ mod tests {
             if opts.skip_tensor == Some(name.as_str()) { return; }
             let dims = if opts.bad_shape_tensor == Some(name.as_str()) { vec![1024] } else { dims.to_vec() };
             let ty = if opts.bad_type_tensor == Some(name.as_str()) { if ty == 0 { 42 } else { 0 } } else { ty };
+            let ty = if opts.ptq_tensors.contains(&name.as_str()) { 143 } else { ty };
             tensors.push((name, dims, ty));
         };
         let (embed, ff, hd) = (u64::from(opts.embed), u64::from(opts.ff), u64::from(opts.head_dim));
-        let (q, kv) = (8 * hd, 2 * hd);
+        let (heads, kv_heads) = if opts.separate_head { (16, 4) } else { (8, 2) };
+        let (q, kv) = (u64::from(heads) * hd, u64::from(kv_heads) * hd);
         push_t("token_embd.weight".into(), &[embed, u64::from(opts.vocab)], 42);
         push_t("output_norm.weight".into(), &[embed], 0);
         let mut rotated = Vec::new();
+        if opts.separate_head {
+            push_t("output.weight".into(), &[embed, u64::from(opts.vocab)], 42);
+            rotated.push("output.weight".to_string());
+        }
         for il in 0..opts.layers {
             for (name, dims) in [
                 ("ffn_gate.weight", [embed, ff]),
@@ -617,8 +658,8 @@ mod tests {
         add_kv!(kv_u32, &format!("{arch}.block_count"), opts.layers);
         add_kv!(kv_u32, &format!("{arch}.embedding_length"), opts.embed);
         add_kv!(kv_u32, &format!("{arch}.feed_forward_length"), opts.ff);
-        add_kv!(kv_u32, &format!("{arch}.attention.head_count"), 8);
-        add_kv!(kv_u32, &format!("{arch}.attention.head_count_kv"), 2);
+        add_kv!(kv_u32, &format!("{arch}.attention.head_count"), heads);
+        add_kv!(kv_u32, &format!("{arch}.attention.head_count_kv"), kv_heads);
         add_kv!(kv_u32, &format!("{arch}.attention.key_length"), opts.head_dim);
         if let Some(value_dim) = opts.value_dim {
             add_kv!(kv_u32, &format!("{arch}.attention.value_length"), value_dim);
@@ -636,8 +677,8 @@ mod tests {
             add_kv!(kv_u32, &format!("{arch}.ssm.inner_size"), 2048);
             add_kv!(kv_u32, &format!("{arch}.ssm.conv_kernel"), 4);
         }
-        add_kv!(kv_u32, "prism.hadamard.version", 2);
-        add_kv!(kv_bool, "prism.hadamard.tied_output", true);
+        add_kv!(kv_u32, "prism.hadamard.version", if opts.separate_head { 1 } else { 2 });
+        add_kv!(kv_bool, "prism.hadamard.tied_output", !opts.separate_head);
         add_kv!(kv_str, "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard");
         add_kv!(kv_str, "prism.hadamard.axis", "input-last-dimension");
         add_kv!(kv_u32, "prism.hadamard.block_size", 512);
@@ -653,22 +694,57 @@ mod tests {
         buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
         buf.extend_from_slice(&nkv.to_le_bytes());
         buf.extend_from_slice(&kvs);
-        for (name, dims, ty) in &tensors {
+        let sizes: Vec<usize> = tensors.iter().map(|(_, dims, ty)| {
+            GgmlType::from_u32(*ty).unwrap().row_bytes(dims[0]) * dims[1..].iter().product::<u64>() as usize
+        }).collect();
+        let mut offset = 0;
+        for ((name, dims, ty), &size) in tensors.iter().zip(&sizes) {
             push_str(&mut buf, name);
             buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
             for &d in dims { buf.extend_from_slice(&d.to_le_bytes()); }
             buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&(offset as u64).to_le_bytes());
+            if opts.populate { offset += size.next_multiple_of(32); }
         }
         let data_offset = buf.len().next_multiple_of(32);
         buf.resize(data_offset, 0);
-        let mut f = std::fs::File::create(path)?;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
         f.write_all(&buf)?;
-        // The fixture tests metadata and inventory. All tensors can share sparse backing.
-        let longest_tensor = tensors.iter().map(|(_, dims, ty)| {
-            GgmlType::from_u32(*ty).unwrap().row_bytes(dims[0]) * dims[1..].iter().product::<u64>() as usize
-        }).max().unwrap();
-        f.set_len((data_offset + longest_tensor) as u64)?;
+        if opts.populate {
+            for (i, ((_, _, ty), &size)) in tensors.iter().zip(&sizes).enumerate() {
+                let mut data = vec![0; size.next_multiple_of(32)];
+                match ty {
+                    0 => {
+                        for x in data[..size].chunks_exact_mut(4) {
+                            x.copy_from_slice(&1f32.to_le_bytes());
+                        }
+                    }
+                    42 | 143 => {
+                        let scale = f16::from_f32(1.0 / 128.0).to_le_bytes();
+                        for (b, block) in data[..size].chunks_exact_mut(if *ty == 143 { 28 } else { 36 }).enumerate() {
+                            let code = (i + b + b / 11) % 3;
+                            if *ty == 143 {
+                                block[..24].fill([0, 128, 255][code]);
+                                block[24..26].fill([0, 127, 253][code]);
+                                block[26..28].copy_from_slice(&scale);
+                            } else {
+                                for q2 in block.chunks_exact_mut(18) {
+                                    q2[..2].copy_from_slice(&scale);
+                                    q2[2..].fill(code as u8 * 0x55);
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                f.write_all(&data)?;
+            }
+            f.flush()?;
+        } else {
+            // Metadata fixtures share sparse backing.
+            f.flush()?;
+            f.get_ref().set_len((data_offset + sizes.into_iter().max().unwrap()) as u64)?;
+        }
         Ok(())
     }
 
@@ -873,18 +949,18 @@ mod tests {
         let gguf = crate::gguf::Gguf::open(&path)?;
         let model = Model::load(&gguf)?;
 
-        assert!(super::super::pack_dense_stream_layers(&model, 24).is_err());
-        let weights = check_model(&model, 256, 32)?;
-        let baseline = super::budget(&model, 256, 32, weights, 24, 256 << 20)?;
+        assert!(super::super::pack_dense_stream_layers(&model, 24, false)?.layers.is_empty());
+        check_model(&model, 256, 32)?;
+        let baseline = super::budget(&model, 256, 32, 24, 256 << 20, false)?;
         assert_eq!(baseline.staging, 0);
         assert_eq!(baseline.packed_host, 0);
         for (resident, expected_layers, expected_pass_bytes) in [(18usize, 6usize, 97_099_776usize), (12, 12, 196_328_448)] {
-            let packed = super::super::pack_dense_stream_layers(&model, resident)?;
+            let packed = super::super::pack_dense_stream_layers(&model, resident, false)?;
             assert_eq!(packed.resident_layers, resident);
             assert_eq!(packed.layers.len(), expected_layers);
             assert_eq!(packed.max_bytes, 16_892_928);
             assert_eq!(packed.layers.iter().map(Vec::len).sum::<usize>(), expected_pass_bytes);
-            let budget = super::budget(&model, 256, 32, weights, resident, 256 << 20)?;
+            let budget = super::budget(&model, 256, 32, resident, 256 << 20, false)?;
             assert_eq!(budget.staging, packed.max_bytes);
             assert_eq!(budget.packed_host, expected_pass_bytes);
             let required = budget.required()?;
@@ -897,11 +973,11 @@ mod tests {
                 assert!(layer_bytes.len() <= packed.max_bytes);
                 let mut prev_end = 0usize;
                 for s in packed.specs.iter().filter(|s| s.il == il) {
-                    assert_eq!(s.off % super::super::STREAM_ALIGN, 0, "blk.{il}.{} unaligned", s.name);
-                    assert!(s.off >= prev_end, "blk.{il}.{} overlaps prior tensor", s.name);
-                    let end = s.off.checked_add(s.len).expect("spec end overflow");
+                    assert_eq!(s.source.offset % super::super::STREAM_ALIGN, 0, "blk.{il}.{} unaligned", s.name);
+                    assert!(s.source.offset >= prev_end, "blk.{il}.{} overlaps prior tensor", s.name);
+                    let end = s.source.offset.checked_add(s.source.bytes).expect("spec end overflow");
                     assert!(end <= layer_bytes.len() && end <= packed.max_bytes, "blk.{il}.{} out of bounds", s.name);
-                    assert_eq!(&layer_bytes[s.off..end], model.w.layer(il, s.name)?.data);
+                    assert_eq!(&layer_bytes[s.source.offset..end], model.w.layer(il, s.name)?.data);
                     prev_end = end;
                 }
             }
@@ -910,6 +986,123 @@ mod tests {
         drop(model);
         drop(gguf);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    const MIXED_PTQ: &[&str] = &["token_embd.weight", "output.weight", "blk.0.ffn_gate.weight", "blk.1.attn_q.weight"];
+
+    fn ptq_fixture<'a>(separate_head: bool, ptq_tensors: &'a [&'a str]) -> SyntheticOpts<'a> {
+        SyntheticOpts {
+            ptq_tensors, separate_head, populate: true, layers: 2, attention_only: true,
+            embed: if separate_head { 4096 } else { 2048 }, ff: 512, vocab: 256,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rs07_ptq_policy_layout_and_budget() -> anyhow::Result<()> {
+        use super::super::{STREAM_ALIGN, pack_dense_stream_layers, weight_layout};
+        let path = std::env::temp_dir().join(format!("rs07-ptq-plan-{}.gguf", std::process::id()));
+        for separate in [false, true] {
+            write_synthetic_bonsai_gguf(&path, &ptq_fixture(separate, MIXED_PTQ))?;
+            let gguf = crate::gguf::Gguf::open(&path)?;
+            let model = Model::load(&gguf)?;
+            let denied = super::check_model_profile(&model, 256, 32, separate, false).unwrap_err();
+            assert!(denied.to_string().contains("--pascal-ptq-unpack"), "{denied:#}");
+            super::check_model_profile(&model, 256, 32, separate, true)?;
+            if separate {
+                assert!(super::check_model_profile(&model, 256, 32, false, true).is_err());
+            }
+            for resident in 0..=2 {
+                let packed = pack_dense_stream_layers(&model, resident, true)?;
+                let budget = super::budget(&model, 256, 32, resident, 128 << 20, true)?;
+                assert_eq!(budget.staging, packed.max_bytes);
+                assert_eq!(budget.packed_host, packed.layers.iter().map(Vec::len).sum::<usize>());
+                let embed = model.cfg.n_embd;
+                assert_eq!(budget.lm_head, 256 * embed / 128 * 36);
+                assert_eq!(budget.compressed_staging, 2 * embed * embed / 128 * 28);
+                let required = budget.required()?;
+                assert!(super::check_vram_budget(required - 1, 2 << 30, required, 256, "PTQ plan").is_err());
+                for spec in &packed.specs {
+                    let src = spec.source;
+                    let dst = spec.compute;
+                    assert_eq!(src.offset % STREAM_ALIGN, 0);
+                    assert_eq!(dst.offset % STREAM_ALIGN, 0);
+                    assert!(dst.offset + dst.bytes <= packed.max_bytes);
+                    let bytes = &packed.layers[spec.il - resident][src.offset..src.offset + src.bytes];
+                    assert_eq!(bytes, model.w.layer(spec.il, spec.name)?.data);
+                    if src.ty == GgmlType::PTQ1_0 {
+                        assert_eq!(dst.ty, GgmlType::Q2_0);
+                        assert_eq!(src.bytes / 28, dst.bytes / 36);
+                    } else {
+                        assert_eq!(src.ty, dst.ty);
+                        assert_eq!(src.bytes, dst.bytes);
+                    }
+                }
+                if resident < 2 {
+                    assert!(packed.specs.iter().any(|s| s.compute.offset != s.source.offset));
+                }
+            }
+            let emb = model.w.get("token_embd.weight")?;
+            assert!(weight_layout(crate::weights::Tensor { cols: 64, ..emb }, true).is_err());
+            assert!(weight_layout(crate::weights::Tensor { rows: usize::MAX, ..emb }, true).is_err());
+        }
+        write_synthetic_bonsai_gguf(&path, &ptq_fixture(false, &["output_norm.weight"]))?;
+        let gguf = crate::gguf::Gguf::open(&path)?;
+        assert!(super::check_model_profile(&Model::load(&gguf)?, 256, 32, false, true).is_err());
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires SM 6.1 and Lenovo NVRTC 12.9"]
+    fn rs07_ptq_mixed_inference() -> anyhow::Result<()> {
+        use super::super::{StreamFault, StreamHealth};
+        let dir = std::env::temp_dir().join(format!("rs07-ptq-mixed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let segment = std::env::var("STRATA_PASCAL_ATTN_SEGMENT").unwrap_or_else(|_| "256".into());
+        for separate in [false, true] {
+            if !separate && segment != "256" { continue; }
+            let q2_path = dir.join("q2.gguf");
+            let ptq_path = dir.join("ptq.gguf");
+            write_synthetic_bonsai_gguf(&q2_path, &ptq_fixture(separate, &[]))?;
+            write_synthetic_bonsai_gguf(&ptq_path, &ptq_fixture(separate, MIXED_PTQ))?;
+            let q2 = crate::gguf::Gguf::open(&q2_path)?;
+            let ptq = crate::gguf::Gguf::open(&ptq_path)?;
+            let q2 = Model::load(&q2)?;
+            let ptq = Model::load(&ptq)?;
+            let mut profiles = vec![0, 1];
+            if !separate { profiles.push(2); }
+            for resident in profiles {
+                let load = |model, allow_ptq| GpuModel::load_pascal_with_ptq_unpack(
+                    model, 0, 64, 16, 128 << 20, Some(resident), None, allow_ptq);
+                let prompt: Vec<u32> = (33..=51).collect();
+                let expected = {
+                    let mut gpu = load(&q2, false)?;
+                    [gpu.prefill(&prompt)?, gpu.step(52)?, gpu.step(53)?]
+                };
+                let mut gpu = load(&ptq, true)?;
+                assert_eq!(gpu.output.as_ref().unwrap().ty, GgmlType::Q2_0);
+                let got = [gpu.prefill(&prompt)?, gpu.step(52)?, gpu.step(53)?];
+                for (got, expected) in got.iter().zip(&expected) {
+                    compare("mixed PTQ vs equivalent Q2", got, expected, 1e-6, 1e-5)?;
+                }
+                if resident < 2 {
+                    let stream = gpu.stream.as_ref().unwrap();
+                    let before = stream.htod_bytes.get();
+                    stream.fault.set(Some(StreamFault::BeforeUnpack(1)));
+                    assert!(format!("{:#}", gpu.step(54).unwrap_err()).contains("unpack blk.1"));
+                    assert!(gpu.stream.as_ref().unwrap().health == StreamHealth::ResetRequired);
+                    assert!(gpu.step(54).is_err());
+                    assert!(before > 0);
+                    gpu.reset()?;
+                    compare("mixed PTQ after reset", &gpu.prefill(&prompt)?, &expected[0], 1e-6, 1e-5)?;
+                } else {
+                    assert!(gpu.stream_stats().is_none());
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -1024,6 +1217,22 @@ mod tests {
         }
         Ok(())
     }
+    const RS07_DECODE_IDS: [u32; 4] = [100, 101, 102, 103];
+
+    fn rs07_prompt_ids() -> Vec<u32> {
+        (33..=97).collect()
+    }
+
+    fn rs07_write_logits(output: &str, logits: &[Vec<f32>], vocab: usize) -> anyhow::Result<()> {
+        let mut file = std::io::BufWriter::new(std::fs::File::create_new(output)?);
+        for row in logits {
+            ensure!(row.len() == vocab && row.iter().all(|x| x.is_finite()), "invalid 9B logits");
+            for value in row { file.write_all(&value.to_le_bytes())?; }
+        }
+        file.flush()?;
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the pinned RS07 9B GGUF, SM 6.1 and the Lenovo CUDA environment"]
     fn rs07_bonsai_9b_logits() -> anyhow::Result<()> {
@@ -1034,8 +1243,8 @@ mod tests {
         let model = Model::load(&gguf)?;
         assert!(check_model(&model, 256, 32).is_err(), "9B requires the geometry validation profile");
         let mut gpu = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(resident), None)?;
-        let prompt: Vec<u32> = (33..=97).collect();
-        let decode = [100, 101, 102, 103];
+        let prompt = rs07_prompt_ids();
+        let decode = RS07_DECODE_IDS;
         let memory = |gpu: &GpuModel<'_>, phase: &str| -> anyhow::Result<()> {
             gpu.gpu.sync()?;
             let (free, total) = gpu.gpu.mem_info()?;
@@ -1056,7 +1265,7 @@ mod tests {
         memory(&gpu, "saved state and decode")?;
 
         let pass_bytes = (resident..model.cfg.n_layer).try_fold(0u64, |total, il| {
-            super::super::stream_layer_bytes(&model, il).map(|bytes| total + bytes as u64)
+            super::super::stream_layer_layout(&model, il, false).map(|(_, bytes, _)| total + bytes as u64)
         })?;
         let (_, _, _, bytes, transfers) = gpu.stream_stats().context("expected 9B streaming")?;
         assert_eq!(bytes, 7 * pass_bytes);
@@ -1069,12 +1278,50 @@ mod tests {
         compare("9B split prefill", &gpu.prefill(&prompt[17..])?, &logits[0], 1e-4, 0.002)?;
         compare("9B decode after split", &gpu.step(decode[0])?, &logits[1], 1e-4, 0.002)?;
 
-        let mut file = std::io::BufWriter::new(std::fs::File::create_new(output)?);
-        for row in logits {
-            ensure!(row.len() == model.cfg.n_vocab && row.iter().all(|x| x.is_finite()), "invalid 9B logits");
-            for value in row { file.write_all(&value.to_le_bytes())?; }
+        rs07_write_logits(&output, &logits, model.cfg.n_vocab)
+    }
+
+    #[test]
+    #[ignore = "requires baseline RS07 logits, the pinned 9B GGUF and Lenovo SM 6.1 CUDA"]
+    fn rs07_bonsai_9b_segmented_logits() -> anyhow::Result<()> {
+        let segment = std::env::var("STRATA_PASCAL_ATTN_SEGMENT")?;
+        ensure!(matches!(segment.as_str(), "64" | "128"), "select segment 64 or 128");
+        let path = std::env::var("RS07_9B_GGUF").context("set RS07_9B_GGUF")?;
+        let output = std::env::var("RS07_9B_LOGITS").context("set RS07_9B_LOGITS to a new output file")?;
+        let baseline = std::fs::read(std::env::var("RS07_9B_BASELINE_LOGITS")
+            .context("set RS07_9B_BASELINE_LOGITS to the HD256 regression output")?)?;
+        let resident = std::env::var("RS07_RESIDENT_LAYERS").map_or(Ok(12), |n| n.parse::<usize>())?;
+        let gguf = crate::gguf::Gguf::open(std::path::Path::new(&path))?;
+        let model = Model::load(&gguf)?;
+        let row_bytes = 4 * model.cfg.n_vocab;
+        ensure!(baseline.len() == (1 + RS07_DECODE_IDS.len()) * row_bytes, "invalid HD256 baseline size");
+
+        let mut gpu = GpuModel::load_pascal_with_streaming(&model, 0, 256, 32, 256 << 20, Some(resident), None)?;
+        let mut logits = vec![gpu.prefill(&rs07_prompt_ids())?];
+        for token in RS07_DECODE_IDS { logits.push(gpu.step(token)?); }
+        rs07_write_logits(&output, &logits, model.cfg.n_vocab)?;
+
+        let argmax = |v: &[f32]| v.iter().enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(i, _)| i).unwrap();
+        let mut first_top1_difference = None;
+        let mut numeric_pass = true;
+        for (step, (actual, bytes)) in logits.iter().zip(baseline.chunks_exact(row_bytes)).enumerate() {
+            let expected: Vec<_> = bytes.chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap())).collect();
+            ensure!(expected.iter().all(|x| x.is_finite()), "non-finite HD256 logits at step {step}");
+            let (got_top1, expected_top1) = (argmax(actual), argmax(&expected));
+            eprintln!("segment {segment}, step {step}: top-1 {got_top1} vs {expected_top1}, match={}", got_top1 == expected_top1);
+            if got_top1 != expected_top1 {
+                first_top1_difference.get_or_insert(step);
+            }
+            if let Err(error) = compare(&format!("segment {segment}, step {step} vs HD256"), actual, &expected, 1e-4, 0.002) {
+                numeric_pass = false;
+                eprintln!("{error:#}");
+            }
         }
-        file.flush()?;
+        eprintln!("segment {segment}: first top-1 divergence = {first_top1_difference:?} (0 = prefill)");
+        ensure!(numeric_pass && first_top1_difference.is_none(), "segmented 9B logits failed acceptance");
         Ok(())
     }
 

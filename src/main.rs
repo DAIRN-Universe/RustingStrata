@@ -257,6 +257,9 @@ struct Engine {
     /// Experimental Pascal dense layer streaming: keep only the first N layers resident in VRAM.
     #[arg(long)]
     pascal_resident_layers: Option<usize>,
+    /// Allow PTQ1_0 weights through GPU unpack to Q2_0 on experimental Pascal CUDA.
+    #[arg(long)]
+    pascal_ptq_unpack: bool,
     /// Run on the CPU when no GPU backend opens (the bare `strata` launch).
     #[arg(skip)]
     cpu_fallback: bool,
@@ -835,7 +838,7 @@ impl Engine {
                 Some(ChunkArg::Fixed(n)) => n,
                 Some(ChunkArg::Dynamic) => anyhow::bail!("experimental Pascal requires a fixed --chunk, not dynamic"),
             };
-            let g = GpuModel::load_pascal_with_streaming(m, self.device[0], self.ctx, chunk, margin, self.pascal_resident_layers, self.ram_cap())?;
+            let g = GpuModel::load_pascal_with_ptq_unpack(m, self.device[0], self.ctx, chunk, margin, self.pascal_resident_layers, self.ram_cap(), self.pascal_ptq_unpack)?;
             say!("Pascal model status Compatible (ctx {}, chunk {chunk}, FP16 KV, one slot)", self.ctx);
             return Ok(Runner::Gpu(Box::new(g)));
         }
@@ -2251,6 +2254,8 @@ fn check_non_pascal_cmd(cmd: &Cmd) -> anyhow::Result<()> {
     if let Some(engine) = engine {
         anyhow::ensure!(engine.pascal_resident_layers.is_none(),
             "--pascal-resident-layers requires STRATA_EXPERIMENTAL_PASCAL=1");
+        anyhow::ensure!(!engine.pascal_ptq_unpack,
+            "--pascal-ptq-unpack requires STRATA_EXPERIMENTAL_PASCAL=1");
     }
     Ok(())
 }
@@ -6553,6 +6558,25 @@ mod flag_tests {
         }
         let ok = super::Cli::try_parse_from(["rustingstrata", "serve"]).unwrap().cmd.unwrap();
         super::check_non_pascal_cmd(&ok).unwrap();
+    }
+
+    #[test]
+    fn rs07_ptq_unpack_flag_requires_pascal_cuda() {
+        use clap::Parser;
+        let args = ["rustingstrata", "generate", "--model", "m.gguf", "--prompt", "hi",
+            "--gpu", "--backend", "cuda", "--kv", "f16"];
+        let default = super::Cli::try_parse_from(args).unwrap().cmd.unwrap();
+        let super::Cmd::Generate { engine, .. } = default else { unreachable!() };
+        assert!(!engine.pascal_ptq_unpack);
+        let enabled = super::Cli::try_parse_from(args.into_iter().chain(["--pascal-ptq-unpack"]))
+            .unwrap().cmd.unwrap();
+        assert!(super::check_non_pascal_cmd(&enabled).unwrap_err().to_string().contains("--pascal-ptq-unpack"));
+        super::check_pascal_cmd(&enabled).unwrap();
+        let mut wrong_backend = args;
+        wrong_backend[8] = "vulkan";
+        let wrong = super::Cli::try_parse_from(wrong_backend.into_iter().chain(["--pascal-ptq-unpack"]))
+            .unwrap().cmd.unwrap();
+        assert!(super::check_pascal_cmd(&wrong).is_err());
     }
 
     #[test]

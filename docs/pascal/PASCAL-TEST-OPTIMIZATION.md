@@ -59,7 +59,7 @@ Run commands from the repository root. Freeze the exact source revision before t
 
 ```bash
 set -euo pipefail
-export CARGO_TARGET_DIR=/opt/rust/target/RustingStrata
+export CARGO_TARGET_DIR="$HOME/rust/target/RustingStrata"
 export RUSTFLAGS="-C target-cpu=x86-64-v3"
 unset CARGO_PROFILE_TEST_OPT_LEVEL
 bundle=$(mktemp -d /tmp/pascal-bundle.XXXXXXXX)

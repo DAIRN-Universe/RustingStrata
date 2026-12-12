@@ -32,7 +32,7 @@ L3 attention adds representative 1/1, 16/4 and 64/8 cases to the existing synchr
 Run L1 on Acer with the configured target directory. Use the portable optimized transfer build, GPU UUID, environment, evidence directory and hash checks from the [Issue #6 runbook](PASCAL-TEST-OPTIMIZATION.md#acer-build-and-lenovo-run). For warm Lenovo measurements, prepare or reuse the matching cubin and keep the test binaries and GPU configuration frozen. The CUDA source and compile policy are unchanged.
 
 ```bash
-CARGO_TARGET_DIR=/opt/rust/target/RustingStrata CARGO_PROFILE_TEST_OPT_LEVEL=0 \
+CARGO_TARGET_DIR="$HOME/rust/target/RustingStrata" CARGO_PROFILE_TEST_OPT_LEVEL=0 \
   RUSTFLAGS="-C target-cpu=x86-64-v3" tools/pascal-test.sh L1
 ```
 

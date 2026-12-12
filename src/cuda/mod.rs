@@ -4,6 +4,32 @@
 use crate::quant::{GgmlType, tables::*};
 use anyhow::{Context, bail};
 use crate::backend::{BATCHED, Backend, Buf, DeviceTimer, MOE_GATE_X, PrefillRead, SAME_X};
+#[allow(dead_code)]
+#[path = "../../examples/rs07_ptq/device.rs"]
+mod ptq_device;
+
+pub(crate) struct PascalPtqUnpacker {
+    stream: Arc<CudaStream>,
+    kernel: CudaFunction,
+}
+
+impl PascalPtqUnpacker {
+    /// Both buffers are allocated on the main CUDA stream, which also submits H2D and compute.
+    pub(crate) fn unpack(&self, src: &Buf, dst: &Buf, blocks: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(blocks > 0 && blocks <= src.len() / 28 && blocks <= dst.len() / 36,
+            "invalid Pascal PTQ unpack buffer extent");
+        let count = u64::try_from(blocks)?;
+        // SAFETY: buffers are disjoint main-stream allocations or bounded views of them.
+        // Their owners enqueue frees on that stream, after the last use.
+        unsafe {
+            self.stream.launch_builder(&self.kernel)
+                .arg(&src.addr()).arg(&dst.addr()).arg(&count)
+                .launch(ptq_device::Unpacker::config(blocks))?;
+        }
+        Ok(())
+    }
+}
+
 use cudarc::driver::{CudaContext, CudaEvent, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, DevicePtr, PinnedHostSlice, LaunchConfig, PushKernelArg, result, sys};
 use cudarc::nvrtc::Ptx;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -148,6 +174,7 @@ pub struct Gpu {
     fns: HashMap<String, CudaFunction>,
     pascal: bool,
     pascal_validate_geometry: bool,
+    pascal_attn_segment: usize,
     /// The int8 prefill GEMM (`gemmi_*`/`gemmis_*`) is compiled in and loaded: sm_80+ only (see `int8_gemm_arch`).
     i8_gemm: bool,
     /// TU116/TU117 (sm_75 without tensor cores) native `__dp4a` path for `gemmi_*`/`gemmis_*`.
@@ -551,6 +578,11 @@ impl KernelPolicy {
         let mut names = kernel_names_with(self.int8_mma, self.dp4a_prefill);
         if self.pascal_prefill {
             names.extend(pascal_prefill::TILES.map(pascal_prefill::Tile::name));
+            for segment in pascal_prefill::SEGMENTS {
+                for phase in ["prefill", "decode"] {
+                    names.push(pascal_prefill::segment_name(phase, segment));
+                }
+            }
         }
         names
     }
@@ -923,12 +955,15 @@ fn load_pascal_module(device: usize) -> anyhow::Result<(Arc<CudaContext>, HashMa
 }
 
 fn check_pascal_tiles(fns: &HashMap<String, CudaFunction>, baseline: i32) -> anyhow::Result<()> {
-    for tile in pascal_prefill::TILES {
+    let tiles = pascal_prefill::TILES.map(|tile| (tile.name(), tile.shared()));
+    let segments = pascal_prefill::SEGMENTS.map(|segment| (
+        pascal_prefill::segment_name("prefill", segment), pascal_prefill::segment_prefill_shared(segment),
+    ));
+    for (name, dynamic) in tiles.into_iter().chain(segments) {
         use sys::CUfunction_attribute as Attr;
-        let name = tile.name();
         let fun = fns.get(&name).with_context(|| format!("missing {name}"))?;
         let stat = fun.shared_size_bytes()?;
-        let dynamic = tile.shared() as i32;
+        let dynamic = dynamic as i32;
         let max_dynamic = fun.get_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)?;
         let max_threads = fun.get_attribute(Attr::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?;
         let registers = fun.get_attribute(Attr::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
@@ -936,6 +971,7 @@ fn check_pascal_tiles(fns: &HashMap<String, CudaFunction>, baseline: i32) -> any
         anyhow::ensure!(stat == 0 && stat + dynamic <= baseline && dynamic <= max_dynamic
             && max_threads >= pascal_prefill::THREADS as i32,
             "{name}: {stat} B static + {dynamic} B dynamic (max {max_dynamic}), {max_threads} max threads");
+        log_pascal_attention_occupancy(fun, &name, dynamic as usize)?;
         crate::say!("RS04-B: {name}: {stat} B static + {dynamic} B dynamic, max {max_dynamic} B dynamic, {max_threads} max threads, {registers} registers, {local} B local/thread");
     }
     Ok(())
@@ -1025,12 +1061,25 @@ fn check_pascal_decode_kernel(fns: &HashMap<String, CudaFunction>, limit: usize,
         "Pascal {name}: {stat} B static + {dynamic} B dynamic exceeds {limit} B device or {max_dynamic} B function limit, or fewer than 256 threads ({max_threads})");
     let registers = f.get_attribute(Attr::CU_FUNC_ATTRIBUTE_NUM_REGS)?;
     let local = f.get_attribute(Attr::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)?;
+    log_pascal_attention_occupancy(f, name, dynamic)?;
     crate::say!("Pascal {name}: {stat} B static + {dynamic} B dynamic, {max_threads} max threads, {registers} registers, {local} B local/thread");
+    Ok(())
+}
+
+fn log_pascal_attention_occupancy(fun: &CudaFunction, name: &str, dynamic: usize) -> anyhow::Result<()> {
+    let blocks = fun.occupancy_max_active_blocks_per_multiprocessor(pascal_prefill::THREADS, dynamic, None)?;
+    // GP107 supports 64 resident warps per SM, with eight warps in these blocks.
+    anyhow::ensure!(blocks > 0, "Pascal {name}: no resident blocks at launch geometry");
+    crate::say!("Pascal {name}: Driver API occupancy {:.1}% ({blocks} blocks/SM)", f64::from(blocks) * 12.5);
     Ok(())
 }
 
 fn check_pascal_decode(fns: &HashMap<String, CudaFunction>, limit: usize) -> anyhow::Result<()> {
     check_pascal_decode_kernel(fns, limit, "attn_decode_256", decode_shared(256))?;
+    for segment in pascal_prefill::SEGMENTS {
+        check_pascal_decode_kernel(fns, limit,
+            &pascal_prefill::segment_name("decode", segment), pascal_prefill::segment_decode_shared(segment))?;
+    }
     check_pascal_decode_kernel(fns, limit, "attn_merge", 0)
 }
 
@@ -1058,6 +1107,10 @@ impl Gpu {
                 "Hadamard block {hadamard_block} exceeds the Pascal launch limits");
         }
         Ok(gpu)
+    }
+
+    pub(crate) fn check_pascal_attention_segment(&self, nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
+        pascal_prefill::check_segment(self.pascal_attn_segment, self.pascal_validate_geometry, nh, nkv, hd)
     }
 
     fn open_device(device: usize, pascal: bool) -> anyhow::Result<Gpu> {
@@ -1096,6 +1149,7 @@ impl Gpu {
         } else {
             crate::say!("{}", device_log(device, &name, arch, (maj, min), policy.gemm == GemmMath::Fp32Fma));
         }
+        let pascal_attn_segment = if pascal { pascal_prefill::segment_from_env()? } else { 256 };
         let stream = ctx.new_stream()?;
         let src = policy.device_source(kv_k_mode, kv_v_mode);
         let (image, _) = ptx(&src, arch, (maj, min))?;
@@ -1123,7 +1177,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, pascal, pascal_validate_geometry: false, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, pascal, pascal_validate_geometry: false, pascal_attn_segment, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default() };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1169,6 +1223,13 @@ impl Gpu {
         if n >= BESIDE { return &self.stream; }
         self.nb.store(n + 1, Relaxed);
         if n % 2 == 1 { &self.side } else { &self.stream }
+    }
+
+    pub(crate) fn pascal_ptq_unpacker(&self) -> anyhow::Result<PascalPtqUnpacker> {
+        let cache = crate::expert_cache::cache_dir();
+        let root = cache.parent().context("missing CUDA cache parent")?;
+        let kernel = ptq_device::Unpacker::load_kernel(&self.ctx, root)?;
+        Ok(PascalPtqUnpacker { stream: self.stream.clone(), kernel })
     }
 
     pub fn ptr<T>(&self, s: &CudaSlice<T>) -> u64 { s.device_ptr(&self.stream).0 }
@@ -1481,6 +1542,7 @@ impl Gpu {
     fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
         let gq_min = if self.pascal {
+            self.check_pascal_attention_segment(nh, nkv, hd)?;
             check_pascal_model_attention(nh, nkv, hd, self.pascal_validate_geometry)?;
             anyhow::ensure!(nt == 1 && qg != 0 && scale.is_finite() && ns1 == ATT_SPLITS_1
                 && xq == 0 && sel == 0 && sst == 0 && sink == 0 && win == 0 && kvt == 0,
@@ -1497,7 +1559,15 @@ impl Gpu {
             (nh * ns * (hd + 2)) as i32
         }; // A token's partials, as attn_merge strides them.
         // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
-        if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, decode_shared(hd) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
+        if gq_min != 0 {
+            let segment = self.pascal_attn_segment;
+            let (name, shared) = if segment == 256 {
+                (format!("attn_decode_{hd}"), decode_shared(hd))
+            } else {
+                (pascal_prefill::segment_name("decode", segment), pascal_prefill::segment_decode_shared(segment))
+            };
+            launch!(self, &name, cfg(((nh * nt) as u32, ns1 as u32), 256, shared as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt);
+        }
         // attn_decode_gqa with the f16 cache at head_dim 128 or 256 also holds 2 chunks of K and V for its cp.async,
         // attn_decode_gqa4_128 one. Turing (sm_75) has 64 KB of shared memory a block: the head_dim 256 chunks do
         // not fit, so it loads them through registers instead (kernels.cu ATT_RUN_CP).
@@ -1691,6 +1761,7 @@ impl Backend for Gpu {
             fns: self.fns.clone(),
             pascal: false,
             pascal_validate_geometry: false,
+            pascal_attn_segment: 256,
             i8_gemm: self.i8_gemm,
             dp4a_gemm: self.dp4a_gemm,
             q8,
@@ -2528,11 +2599,13 @@ impl Backend for Gpu {
         let lengths = lengths.context("Pascal prefill requires model buffer extents")?;
         let request = Request { start: pos, queries: t, nh, nkv, hd, scale };
         let options = Options { k_mode: self.kv_k_mode, v_mode: self.kv_v_mode, qm, mw, sink, win };
-        let plan = request.model_plan_for_validation(lengths, options, self.pascal_validate_geometry)?;
+        let segment = self.pascal_attn_segment;
+        let plan = request.model_plan_for_validation(lengths, options, self.pascal_validate_geometry, segment)?;
+        let name = if segment == 256 { plan.tile.name() } else { pascal_prefill::segment_name("prefill", segment) };
         anyhow::ensure!(self.nb.load(Relaxed) == usize::MAX &&
             self.stream.capture_status()? == sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE,
             "Pascal prefill requires the uncaptured main stream");
-        launch!(self, &plan.tile.name(), plan.config, q, kc, vc, qg, out, step, plan.queries, plan.nh, plan.nkv, scale, plan.end);
+        launch!(self, &name, plan.config, q, kc, vc, qg, out, step, plan.queries, plan.nh, plan.nkv, scale, plan.end);
         Ok(())
     }
 
@@ -3177,7 +3250,7 @@ mod tests {
         let src = pascal.device_source(0, 0);
         let names = pascal.kernel_names();
         let ordinary = super::kernel_names_with(false, false);
-        assert_eq!(names.len(), ordinary.len() + TILES.len());
+        assert_eq!(names.len(), ordinary.len() + TILES.len() + 2 * super::pascal_prefill::SEGMENTS.len());
         assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len());
         assert_eq!(&names[..ordinary.len()], ordinary.as_slice());
         for (tile, invocation, shared) in [
@@ -3189,6 +3262,19 @@ mod tests {
             let expected = tile.name();
             assert_eq!(names.iter().filter(|name| name.as_str() == expected.as_str()).count(), 1);
             assert!(src.lines().any(|line| line == invocation));
+        }
+        for (segment, prefill, decode) in [(64, 10_368, 2_048), (128, 18_560, 4_096)] {
+            use super::pascal_prefill::*;
+            assert_eq!(segment_prefill_shared(segment), prefill);
+            assert_eq!(segment_decode_shared(segment), decode);
+            assert!(src.lines().any(|line| line == format!("DEF_PASCAL_SEGMENT({segment})")));
+            for phase in ["prefill", "decode"] {
+                assert!(names.contains(&segment_name(phase, segment)));
+            }
+            assert!(check_segment(segment, true, 16, 4, 256).is_ok());
+            assert!(check_segment(segment, false, 16, 4, 256).is_err());
+            assert!(check_segment(segment, true, 8, 2, 256).is_err());
+            assert!(check_segment(segment, true, 16, 4, 128).is_err());
         }
         for cc in [(7, 0), (7, 5), (8, 0)] {
             assert!(!policy(cc).device_source(0, 0).contains("PASCAL_PREFILL_THREADS"));

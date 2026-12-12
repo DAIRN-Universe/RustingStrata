@@ -3,6 +3,35 @@ use std::fmt::Write;
 
 pub(super) const THREADS: u32 = 256;
 const BK: usize = 32;
+pub(super) const SEGMENTS: [usize; 2] = [64, 128];
+
+pub(super) fn segment_from_env() -> anyhow::Result<usize> {
+    match std::env::var("STRATA_PASCAL_ATTN_SEGMENT").as_deref() {
+        Ok("64") => Ok(64),
+        Ok("128") => Ok(128),
+        Ok("256") | Err(std::env::VarError::NotPresent) => Ok(256),
+        _ => anyhow::bail!("STRATA_PASCAL_ATTN_SEGMENT must be 64, 128 or 256"),
+    }
+}
+
+pub(super) fn check_segment(segment: usize, validate: bool, nh: usize, nkv: usize, hd: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(segment == 256 || (validate && (nh, nkv, hd) == (16, 4, 256)),
+        "STRATA_PASCAL_ATTN_SEGMENT={segment} requires Pascal geometry validation and 16 Q / 4 KV / HD256");
+    Ok(())
+}
+
+pub(super) fn segment_name(phase: &str, segment: usize) -> String {
+    format!("attn_{phase}_pascal_256_s{segment}")
+}
+
+pub(super) const fn segment_prefill_shared(segment: usize) -> u32 {
+    let bq = TILES[2].bq;
+    (4 * (bq * segment + bq * BK + BK * (segment / 2 + 1))) as u32
+}
+
+pub(super) const fn segment_decode_shared(segment: usize) -> usize {
+    4 * (THREADS as usize / 32) * segment
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Tile {
@@ -32,6 +61,9 @@ pub(super) fn append_source(source: &mut String) {
     source.push_str(include_str!("pascal_prefill.cu"));
     for tile in TILES {
         writeln!(source, "DEF_PASCAL_PREFILL({}, {})", tile.hd, tile.bq).unwrap();
+    }
+    for segment in SEGMENTS {
+        writeln!(source, "DEF_PASCAL_SEGMENT({segment})").unwrap();
     }
 }
 
@@ -96,10 +128,10 @@ pub(super) mod launch {
     impl Request {
         #[cfg(test)]
         pub(in crate::cuda) fn model_plan(self, lengths: Lengths, options: Options) -> anyhow::Result<Plan> {
-            self.model_plan_for_validation(lengths, options, false)
+            self.model_plan_for_validation(lengths, options, false, 256)
         }
 
-        pub(in crate::cuda) fn model_plan_for_validation(self, lengths: Lengths, options: Options, validate: bool) -> anyhow::Result<Plan> {
+        pub(in crate::cuda) fn model_plan_for_validation(self, lengths: Lengths, options: Options, validate: bool, segment: usize) -> anyhow::Result<Plan> {
             use crate::cuda::{PASCAL_MAX_CHUNK, PASCAL_MAX_CONTEXT};
 
             if validate {
@@ -111,7 +143,12 @@ pub(super) mod launch {
                 && self.start.checked_add(self.queries).is_some_and(|end| end <= PASCAL_MAX_CONTEXT),
                 "Pascal model prefill requires 1..={PASCAL_MAX_CHUNK} queries within {PASCAL_MAX_CONTEXT} rows");
             ensure!(lengths.gate.is_some(), "Pascal prefill requires gate buffer extent");
-            self.plan(lengths, options)?.context("empty Pascal model prefill plan")
+            super::check_segment(segment, validate, self.nh, self.nkv, self.hd)?;
+            let mut plan = self.plan(lengths, options)?.context("empty Pascal model prefill plan")?;
+            if segment != 256 {
+                plan.config.shared_mem_bytes = super::segment_prefill_shared(segment);
+            }
+            Ok(plan)
         }
 
         pub(in crate::cuda) fn plan(self, lengths: Lengths, options: Options) -> anyhow::Result<Option<Plan>> {
